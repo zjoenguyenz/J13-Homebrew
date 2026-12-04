@@ -95,6 +95,14 @@ export function createAgentClient({http, Packages, FileSystem, log = () => {}}) 
     await ensure();
     return on ? call('/api/safe-boot?profile=autoload', {method: 'POST', body: ''}) : call('/api/safe-boot', {method: 'DELETE'});
   }
+  /** Welcome Hub (agent 0.6+): {readable, known, users, rows, visible, enabled, bridge, widgetsDir, backup}, or null. */
+  async function welcomeHub() {
+    try { return await call('/api/welcome-hub'); } catch { return null; }
+  }
+  async function setWelcomeHub(on) {
+    await ensure();
+    return on ? call('/api/welcome-hub', {method: 'POST', body: ''}) : call('/api/welcome-hub', {method: 'DELETE'});
+  }
   async function leaveSafeMode() {
     return call('/api/safe-boot/reset', {method: 'POST', body: ''});
   }
@@ -112,5 +120,5 @@ export function createAgentClient({http, Packages, FileSystem, log = () => {}}) 
     return call('/api/restore', {method: 'POST', body: text});
   }
 
-  return {info, ensure, restart, load, boot, stop, running, pin, safeBoot, setSafeBoot, leaveSafeMode, backupText, restoreText, lastInfo: () => lastInfo};
+  return {info, ensure, restart, load, boot, stop, running, pin, safeBoot, setSafeBoot, leaveSafeMode, welcomeHub, setWelcomeHub, backupText, restoreText, lastInfo: () => lastInfo};
 }

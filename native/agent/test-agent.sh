@@ -1,6 +1,7 @@
 #!/bin/bash
 # HTTP test of J13PS Agent on Linux (built with AGENT_ROOT=/tmp/agentroot, LOADER_PORT=19021).
-#   gcc -std=gnu11 -DAGENT_ROOT='"/tmp/agentroot"' -DLOADER_PORT=19021 -DWATCH_SECONDS=1 -DSETTLE_SECONDS=6 -DBOOT_WINDOW_SECONDS=1000000000 -DSANDBOX_ROOT='"/tmp/agentroot/sandbox"' -o /tmp/j13ps-agent native/agent/j13ps-agent.c
+#   gcc -c -O2 -w -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -o /tmp/sqlite3.o native/agent/sqlite/sqlite3.c
+#   gcc -std=gnu11 -DAGENT_ROOT='"/tmp/agentroot"' -DLOADER_PORT=19021 -DWATCH_SECONDS=1 -DSETTLE_SECONDS=6 -DBOOT_WINDOW_SECONDS=1000000000 -DSANDBOX_ROOT='"/tmp/agentroot/sandbox"' -DWH_APPDB='"/tmp/agentroot/app.db"' -o /tmp/j13ps-agent native/agent/j13ps-agent.c /tmp/sqlite3.o -lm
 set -u
 AGENT=${AGENT:-/tmp/j13ps-agent}
 fail=0
@@ -289,6 +290,33 @@ check "pldmgr: a list without elfldr is refused" "$(curl -s -o /dev/null -w '%{h
 check "pldmgr: refused list left alone" "$(tr '\n' '|' < $P/autoload.txt)" 'local/a|local/b|'
 printf 'J13PS-BACKUP 1\n=== autoload.txt\n|local/a\n|local/ghost\n' > /tmp/pb.txt
 contains "pldmgr: restore names missing folders" "$(curl -s -X POST --data-binary @/tmp/pb.txt $L/api/restore)" '"missingPayloads":["local/ghost"]'
+quit_agent
+
+# ---- Welcome Hub (built with WH_APPDB=/tmp/agentroot/app.db): only tbl_iconinfo_*.visible changes
+python3 - <<'PYDB'
+import sqlite3
+c = sqlite3.connect('/tmp/agentroot/app.db')
+c.execute('PRAGMA journal_mode=DELETE')
+for t in ('tbl_iconinfo_0424499924', 'tbl_iconinfo_0424499925'):
+    c.execute(f'CREATE TABLE "{t}" (titleId TEXT, visible INTEGER, other TEXT)')
+    c.executemany(f'INSERT INTO "{t}" VALUES (?,?,?)', [('NPXS40063', 0, 'hub'), ('PPSA01234', 1, 'game')])
+c.execute('CREATE TABLE tbl_contentinfo (titleId TEXT, titleName TEXT)')
+c.execute("INSERT INTO tbl_contentinfo VALUES ('NPXS40063', 'Welcome')")
+c.commit()
+PYDB
+printf 'AGENT1\n8891\n' | "$AGENT" > /dev/null 2>&1 & sleep 0.5
+contains "welcome hub: status reads app.db" "$(curl -s $L/api/welcome-hub)" '"readable":true,"known":true,"users":2,"rows":2,"visible":0,"enabled":false'
+contains "welcome hub: on" "$(curl -s -X POST $L/api/welcome-hub)" '"ok":true,"visible":2,"rows":2'
+check "welcome hub: only the hub rows changed" "$(python3 -c "import sqlite3;c=sqlite3.connect('/tmp/agentroot/app.db');print(c.execute('SELECT group_concat(titleId||visible||other) FROM tbl_iconinfo_0424499924').fetchone()[0])")" 'NPXS400631hub,PPSA012341game'
+contains "welcome hub: status on" "$(curl -s $L/api/welcome-hub)" '"visible":2,"enabled":true'
+check "welcome hub: original backup kept" "$(python3 -c "import sqlite3;c=sqlite3.connect('/tmp/agentroot/j13ps-hb/backups/app.db.j13-original');print(c.execute(\"SELECT visible FROM tbl_iconinfo_0424499925 WHERE titleId='NPXS40063'\").fetchone()[0])")" 0
+contains "welcome hub: off" "$(curl -s -X DELETE $L/api/welcome-hub)" '"ok":true,"visible":0'
+check "welcome hub: original backup not overwritten by a later change" "$(python3 -c "import sqlite3;c=sqlite3.connect('/tmp/agentroot/j13ps-hb/backups/app.db.j13-original');print(c.execute(\"SELECT visible FROM tbl_iconinfo_0424499925 WHERE titleId='NPXS40063'\").fetchone()[0])")" 0
+check "welcome hub: before-change backup is the 'on' state" "$(python3 -c "import sqlite3;c=sqlite3.connect('/tmp/agentroot/j13ps-hb/backups/app.db.before-wh');print(c.execute(\"SELECT visible FROM tbl_iconinfo_0424499925 WHERE titleId='NPXS40063'\").fetchone()[0])")" 1
+python3 -c "import sqlite3;c=sqlite3.connect('/tmp/agentroot/app.db');c.execute(\"DELETE FROM tbl_contentinfo\");c.commit()"
+check "welcome hub: refused where the console has no hub entry" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $L/api/welcome-hub)" 409
+rm -f /tmp/agentroot/app.db
+contains "welcome hub: no app.db is reported, not an error page" "$(curl -s $L/api/welcome-hub)" '"readable":false'
 quit_agent
 
 kill $LOADER 2>/dev/null

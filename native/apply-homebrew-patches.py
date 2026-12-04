@@ -20,6 +20,7 @@ if not (root / "native/ps5/package_installer.cpp").exists():
     sys.exit("run from the ps5-react root")
 
 shutil.copy2(here / "agent/j13ps-agent.c", root / "native/ps5/payloads/j13ps-agent.c")
+shutil.copytree(here / "agent/sqlite", root / "native/ps5/payloads/sqlite", dirs_exist_ok=True)   # agent 0.6: Welcome Hub
 
 p = root / "native/ps5/package_installer.cpp"; s = p.read_text()
 old = '''int submit(Job& job, std::string& error) {
@@ -35,13 +36,27 @@ if "j13ps-agent.elf" not in s:
     p.write_text(s.replace(old, new))
 
 p = root / "tools/build_ps5.py"; s = p.read_text()
+# Agent build: SQLite (third-party, -w) as its own object, the agent itself with -Werror.
+AGENT_BUILD = '''    agent = BUILD / "j13ps-agent.elf"
+    sqlite_obj = BUILD / "j13ps-sqlite3.o"
+    payloads = ROOT / "native/ps5/payloads"
+    if not sqlite_obj.exists() or sqlite_obj.stat().st_mtime < (payloads / "sqlite/sqlite3.c").stat().st_mtime:
+        run([sdk / "bin/prospero-clang", "-c", "-O2", "-w", "-DSQLITE_THREADSAFE=0", "-DSQLITE_OMIT_LOAD_EXTENSION",
+             "-o", sqlite_obj, payloads / "sqlite/sqlite3.c"], env=env, log=BUILD / "j13ps-sqlite.log")
+    run([sdk / "bin/prospero-clang", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", agent,
+         payloads / "j13ps-agent.c", sqlite_obj], env=env, log=BUILD / "j13ps-agent.log")
+'''
+OLD_AGENT_BUILD = '''    agent = BUILD / "j13ps-agent.elf"
+    run([sdk / "bin/prospero-clang", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", agent,
+         ROOT / "native/ps5/payloads/j13ps-agent.c"], env=env, log=BUILD / "j13ps-agent.log")
+'''
+if OLD_AGENT_BUILD in s:   # a framework copy patched before agent 0.6
+    s = s.replace(OLD_AGENT_BUILD, AGENT_BUILD)
+    p.write_text(s)
 if "j13ps-agent.elf" not in s:
     old = '''    # RAR sets extract in a payload of their own'''
     assert s.count(old) == 1, "build_ps5.py: payload build anchor not found"
-    s = s.replace(old, '''    agent = BUILD / "j13ps-agent.elf"
-    run([sdk / "bin/prospero-clang", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", agent,
-         ROOT / "native/ps5/payloads/j13ps-agent.c"], env=env, log=BUILD / "j13ps-agent.log")
-''' + old)
+    s = s.replace(old, AGENT_BUILD + old)
     old2 = '''    shutil.copy2(installer, app / "pkg-installer.elf")'''
     assert s.count(old2) == 1, "build_ps5.py: installer copy anchor not found"
     s = s.replace(old2, old2 + '''\n    shutil.copy2(agent, app / "j13ps-agent.elf")''')

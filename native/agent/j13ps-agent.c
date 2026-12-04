@@ -40,6 +40,7 @@
 #include <sys/time.h>
 #include <ctype.h>
 #include <stddef.h>
+#include "sqlite/sqlite3.h"
 #if defined(__FreeBSD__) || defined(__PROSPERO__) || defined(__ORBIS__)
 #include <sys/sysctl.h>
 #include <sys/user.h>
@@ -52,7 +53,7 @@
 #ifndef LOADER_PORT
 #define LOADER_PORT 9021
 #endif
-#define AGENT_VERSION "0.5.2"
+#define AGENT_VERSION "0.6.0"
 #define DEFAULT_PORT 8891
 #define HB_DIR AGENT_ROOT "/j13ps-hb"
 #define DEFAULT_PAYLOAD_DIR AGENT_ROOT "/ps5_autoloader"
@@ -371,7 +372,7 @@ static size_t json_escape(char *out, size_t cap, const char *s) {
 static void reply(int fd, int status, const char *type, const char *body, size_t len) {
   const char *text = status == 200 ? "OK" : status == 400 ? "Bad Request" : status == 401 ? "Unauthorized" :
     status == 403 ? "Forbidden" : status == 404 ? "Not Found" : status == 409 ? "Conflict" : status == 413 ? "Payload Too Large" :
-    status == 429 ? "Too Many Requests" : status == 502 ? "Bad Gateway" : "Internal Server Error";
+    status == 422 ? "Unprocessable Content" : status == 429 ? "Too Many Requests" : status == 503 ? "Service Unavailable" : status == 502 ? "Bad Gateway" : "Internal Server Error";
   char head[256];
   int n = snprintf(head, sizeof head, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
     status, text, type, len);
@@ -1256,6 +1257,132 @@ static void watch_tick(void) {
   free(ents);
 }
 
+// ---------------------------------------------------------------- Welcome Hub
+// The Welcome Hub (NPXS40063) shows when its row in every tbl_iconinfo_<user>
+// table of the shell's app.db has visible = 1 (what WelcomeHubActivator sets).
+// Turning it on or off changes only that column, inside one transaction, after
+// a backup made with SQLite's backup API (consistent while the shell has the
+// database open): backups/app.db.j13-original once, app.db.before-wh each time.
+#ifndef WH_APPDB
+#define WH_APPDB "/system_data/priv/mms/app.db"
+#endif
+#define WH_TITLE "NPXS40063"
+#define WH_BRIDGE_PORT 8098
+
+static int wh_open(sqlite3 **db, int flags, char *err, size_t errcap) {
+  if (sqlite3_open_v2(WH_APPDB, db, flags, 0) != SQLITE_OK) {
+    snprintf(err, errcap, "cannot open app.db: %s", *db ? sqlite3_errmsg(*db) : "out of memory");
+    sqlite3_close(*db); *db = 0;
+    return -1;
+  }
+  sqlite3_busy_timeout(*db, 5000);
+  return 0;
+}
+
+// The tbl_iconinfo_<user> tables (one per user on the console).
+static int wh_tables(sqlite3 *db, char names[][64], int cap) {
+  sqlite3_stmt *st = 0; int n = 0;
+  if (sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'tbl_iconinfo_*' ORDER BY name", -1, &st, 0) != SQLITE_OK) return -1;
+  while (sqlite3_step(st) == SQLITE_ROW && n < cap) {
+    const char *t = (const char *)sqlite3_column_text(st, 0);
+    if (t && strlen(t) < 64) snprintf(names[n++], 64, "%s", t);
+  }
+  sqlite3_finalize(st);
+  return n;
+}
+
+// Counts users, rows for the hub and visible rows; *known: the hub's content row exists.
+static int wh_count(sqlite3 *db, int *users, int *rows, int *visible, int *known) {
+  char names[16][64];
+  int n = wh_tables(db, names, 16);
+  if (n < 0) return -1;
+  *users = n; *rows = 0; *visible = 0; *known = 0;
+  for (int i = 0; i < n; i++) {
+    char *sql = sqlite3_mprintf("SELECT \"visible\" FROM \"%w\" WHERE \"titleId\" = '" WH_TITLE "'", names[i]);
+    sqlite3_stmt *st = 0;
+    if (sql && sqlite3_prepare_v2(db, sql, -1, &st, 0) == SQLITE_OK) {
+      while (sqlite3_step(st) == SQLITE_ROW) { (*rows)++; if (sqlite3_column_int(st, 0) == 1) (*visible)++; }
+    }
+    sqlite3_finalize(st); sqlite3_free(sql);
+  }
+  sqlite3_stmt *st = 0;
+  if (sqlite3_prepare_v2(db, "SELECT 1 FROM tbl_contentinfo WHERE titleId = '" WH_TITLE "'", -1, &st, 0) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) *known = 1;
+  sqlite3_finalize(st);
+  return 0;
+}
+
+static int port_answers(int port) {
+  int s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s < 0) return 0;
+  struct sockaddr_in a; memset(&a, 0, sizeof a);
+  a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int ok = !connect(s, (struct sockaddr *)&a, sizeof a);
+  close(s);
+  return ok;
+}
+
+static int wh_backup(sqlite3 *db, const char *path) {
+  sqlite3 *out = 0;
+  if (sqlite3_open(path, &out) != SQLITE_OK) { sqlite3_close(out); return -1; }
+  sqlite3_backup *b = sqlite3_backup_init(out, "main", db, "main");
+  int rc = b ? sqlite3_backup_step(b, -1) : SQLITE_ERROR;
+  if (b) sqlite3_backup_finish(b);
+  rc = (rc == SQLITE_DONE && sqlite3_errcode(out) == SQLITE_OK) ? 0 : -1;
+  sqlite3_close(out);
+  return rc;
+}
+
+static void welcome_hub_status(int fd) {
+  sqlite3 *db = 0; char err[200];
+  int users = 0, rows = 0, visible = 0, known = 0;
+  int readable = !wh_open(&db, SQLITE_OPEN_READONLY, err, sizeof err) && !wh_count(db, &users, &rows, &visible, &known);
+  sqlite3_close(db);
+  struct stat st;
+  char body[600];
+  snprintf(body, sizeof body,
+           "{\"readable\":%s,\"known\":%s,\"users\":%d,\"rows\":%d,\"visible\":%d,\"enabled\":%s,\"bridge\":%s,\"widgetsDir\":%s,\"backup\":%s}",
+           readable ? "true" : "false", known ? "true" : "false", users, rows, visible,
+           rows > 0 && visible == rows ? "true" : "false", port_answers(WH_BRIDGE_PORT) ? "true" : "false",
+           !stat(AGENT_ROOT "/wh-widgets", &st) && S_ISDIR(st.st_mode) ? "true" : "false",
+           !stat(HB_DIR "/backups/app.db.j13-original", &st) ? "true" : "false");
+  reply_json(fd, 200, body);
+}
+
+static void welcome_hub_set(int fd, int on) {
+  sqlite3 *db = 0; char err[300] = "";
+  if (wh_open(&db, SQLITE_OPEN_READWRITE, err, sizeof err)) { reply_error(fd, 500, err); return; }
+  int users = 0, rows = 0, visible = 0, known = 0;
+  if (wh_count(db, &users, &rows, &visible, &known) || !rows || !known) {
+    sqlite3_close(db);
+    reply_error(fd, 409, "this console's app.db has no Welcome Hub entry (needs firmware 10.00+ and a System Feature Update)");
+    return;
+  }
+  mkdirs(HB_DIR "/backups");
+  struct stat st;
+  if (stat(HB_DIR "/backups/app.db.j13-original", &st)) wh_backup(db, HB_DIR "/backups/app.db.j13-original");
+  if (wh_backup(db, HB_DIR "/backups/app.db.before-wh")) { sqlite3_close(db); reply_error(fd, 500, "cannot back up app.db; nothing was changed"); return; }
+  char names[16][64];
+  int n = wh_tables(db, names, 16), failed = 0;
+  if (sqlite3_exec(db, "BEGIN IMMEDIATE", 0, 0, 0) != SQLITE_OK) { sqlite3_close(db); reply_error(fd, 503, "app.db is busy; try again"); return; }
+  for (int i = 0; i < n && !failed; i++) {
+    char *sql = sqlite3_mprintf("UPDATE \"%w\" SET \"visible\" = %d WHERE \"titleId\" = '" WH_TITLE "'", names[i], on ? 1 : 0);
+    failed = !sql || sqlite3_exec(db, sql, 0, 0, 0) != SQLITE_OK;
+    sqlite3_free(sql);
+  }
+  if (failed) { snprintf(err, sizeof err, "update failed: %s", sqlite3_errmsg(db)); sqlite3_exec(db, "ROLLBACK", 0, 0, 0); sqlite3_close(db); reply_error(fd, 500, err); return; }
+  if (sqlite3_exec(db, "COMMIT", 0, 0, 0) != SQLITE_OK) { sqlite3_exec(db, "ROLLBACK", 0, 0, 0); sqlite3_close(db); reply_error(fd, 503, "app.db is busy; nothing was changed"); return; }
+  wh_count(db, &users, &rows, &visible, &known);
+  sqlite3_close(db);
+  int ok = on ? visible == rows : visible == 0;
+  char line[120];
+  snprintf(line, sizeof line, "welcome hub %s: %d of %d users visible", on ? "on" : "off", visible, rows);
+  watch_event(line);
+  char body[200];
+  snprintf(body, sizeof body, "{\"ok\":%s,\"visible\":%d,\"rows\":%d,\"next\":\"%s\"}", ok ? "true" : "false", visible, rows,
+           on ? "sign out and sign in again (or restart) to see the Welcome Hub" : "sign out and sign in again");
+  reply_json(fd, ok ? 200 : 500, body);
+}
+
 // ---------------------------------------------------------------- request handling
 typedef struct {
   char method[8];
@@ -1622,6 +1749,12 @@ static void handle(int fd, int local) {
     return;
   }
   if (!strcmp(rq.path, "/api/restore") && !strcmp(rq.method, "POST")) { handle_restore(fd, &rq); return; }
+
+  if (!strcmp(rq.path, "/api/welcome-hub")) {
+    if (!strcmp(rq.method, "GET")) { welcome_hub_status(fd); return; }
+    if (!strcmp(rq.method, "POST")) { welcome_hub_set(fd, 1); return; }
+    if (!strcmp(rq.method, "DELETE")) { welcome_hub_set(fd, 0); return; }
+  }
 
   if (!strcmp(rq.path, "/api/safe-boot")) {
     if (!strcmp(rq.method, "GET")) { safe_boot_status(fd); return; }

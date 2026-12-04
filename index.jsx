@@ -25,7 +25,7 @@ import {fwNumber} from './state/feeds.js';
 import {KIND_INFO, formatBytes, ago} from './state/assets.js';
 import {Button, PrimaryButton, Badge, Progress, Icon, Section, jobLine, plainText, hint, small, body} from './ui.jsx';
 
-const VERSION = '0.5.2';
+const VERSION = '0.6.0';
 const BACKUP_DIR = '/data/j13ps-hb/backups';
 const PAYLOAD_DIRS = [DEFAULT_PAYLOAD_DIR, '/data/payloads', '/mnt/usb0/ps5_autoloader'];
 const ACTIVE = ['queued', 'downloading', 'extracting', 'installing', 'moving'];
@@ -453,6 +453,33 @@ function BackupSection({agent, onMessage}) {
 }
 
 // ---------------------------------------------------------------- Settings
+// Welcome Hub on/off (J13PS Agent changes only its visible flag in app.db, after a backup) and
+// whether Welcome Hub Bridge, which shows the widgets, is running.
+function WelcomeHubSection({agent, onMessage}) {
+  const [hub, setHub] = useState(null);
+  const reload = () => agent.welcomeHub().then(setHub);
+  useEffect(() => { reload(); }, []);
+  const act = (on) => {
+    onMessage(on ? 'Turning the Welcome Hub on...' : 'Turning the Welcome Hub off...');
+    agent.setWelcomeHub(on).then(result => { onMessage(`Welcome Hub ${on ? 'on' : 'off'} for ${result.rows} user(s): ${result.next}`); reload(); })
+      .catch(err => onMessage(err.message));
+  };
+  const line = !hub ? 'Start the agent to see the Welcome Hub.'
+    : !hub.readable ? 'The agent cannot read the console\'s app.db.'
+    : !hub.known ? 'This console has no Welcome Hub entry (firmware 10.00+ with a System Feature Update).'
+    : `Welcome Hub ${hub.enabled ? 'on' : hub.visible ? `on for ${hub.visible} of ${hub.rows} users` : 'off'} · Bridge ${hub.bridge ? 'running' : 'not running'}`;
+  return (
+    <Section title="WELCOME HUB">
+      <Text style={body}>{line}</Text>
+      <Text style={small}>The agent turns the Welcome Hub on in the console's app.db (a copy is kept in /data/j13ps-hb/backups). Sign out and in again to see it. It needs a fake-activated, signed-in account (ProsperoMgr). Welcome Hub Bridge must run at each boot for the J13 widgets.</Text>
+      <View className="flex-row gap-3">
+        {hub?.known ? <Button label={hub.enabled ? 'Welcome Hub: on' : 'Welcome Hub: off'} onPress={() => act(!hub.enabled)} /> : null}
+        <Button label="Check again" onPress={reload} />
+      </View>
+    </Section>
+  );
+}
+
 function SettingsPage({store, log, agent, onMessage}) {
   const settings = store.settings();
   const [agentInfo, setAgentInfo] = useState(agent.lastInfo());
@@ -498,9 +525,10 @@ function SettingsPage({store, log, agent, onMessage}) {
         </Section>
         <SafeBootSection agent={agent} onMessage={onMessage} />
         <BackupSection agent={agent} onMessage={onMessage} />
+        <WelcomeHubSection agent={agent} onMessage={onMessage} />
         <Section title="J13 HUB WIDGETS (WELCOME HUB)">
           <Text style={body}>{`${widgetList().length} widgets: ${widgetList().map(w => w.title).join(', ')}`}</Text>
-          <Text style={small}>{`Installs into ${WIDGETS_DIR}. They show on the Welcome Hub while Welcome Hub Bridge runs (Store > Welcome Hub Bridge), next to Welcome Hub Activator. Then Edit Widgets (R3) to place them.`}</Text>
+          <Text style={small}>{`Installs into ${WIDGETS_DIR}. They show on the Welcome Hub while Welcome Hub Bridge runs (Store > Welcome Hub Bridge). Then Edit Widgets (R3) to place them.`}</Text>
           <View className="flex-row gap-3">
             <Button label="Install / update J13 widgets" onPress={() => run(() => {
               const result = installWidgets(FileSystem, log.log);
@@ -513,7 +541,7 @@ function SettingsPage({store, log, agent, onMessage}) {
           <Text style={small}>Point this at the folder your autoloader or Payload Manager reads.</Text>
           <View className="flex-row gap-3">
             {PAYLOAD_DIRS.map(dir => (
-              <Button key={dir} label={dir === settings.payloadDir ? `• ${dir}` : dir}
+              <Button key={dir} label={dir === store.payloadDir() ? `• ${dir}` : dir}
                 onPress={() => run(() => { store.setPayloadDir(dir); return `Payload folder: ${dir}`; })} />
             ))}
           </View>
