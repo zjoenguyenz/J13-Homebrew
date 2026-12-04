@@ -93,13 +93,23 @@ enum FileRules {
     }
 
     static func ranked(_ files: [ReleaseFile], pattern: String?) -> [ReleaseFile] {
-        let only = pattern.flatMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
-        return files
-            .filter { file in only.map { $0.firstMatch(in: file.name, range: NSRange(file.name.startIndex..., in: file.name)) != nil } ?? true }
-            .map { ($0, score($0.name) + (only == nil ? 0 : 100)) }
-            .filter { $0.1 >= (only == nil ? 0 : 100) }
-            .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.name < $1.0.name }
-            .map(\.0)
+        var only: NSRegularExpression? = nil
+        if let pattern { only = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) }
+        var scored: [(file: ReleaseFile, score: Int)] = []
+        for file in files {
+            if let only {
+                let range = NSRange(file.name.startIndex..., in: file.name)
+                if only.firstMatch(in: file.name, range: range) == nil { continue }
+            }
+            let value: Int = score(file.name)
+            if value < 0 { continue }
+            scored.append((file: file, score: value))
+        }
+        scored.sort { left, right in
+            if left.score != right.score { return left.score > right.score }
+            return left.file.name < right.file.name
+        }
+        return scored.map { $0.file }
     }
 }
 
