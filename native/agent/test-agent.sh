@@ -1,6 +1,6 @@
 #!/bin/bash
 # HTTP test of J13PS Agent on Linux (built with AGENT_ROOT=/tmp/agentroot, LOADER_PORT=19021).
-#   gcc -std=gnu11 -DAGENT_ROOT='"/tmp/agentroot"' -DLOADER_PORT=19021 -DWATCH_SECONDS=1 -DSETTLE_SECONDS=2 -DBOOT_WINDOW_SECONDS=1000000000 -DSANDBOX_ROOT='"/tmp/agentroot/sandbox"' -o /tmp/j13ps-agent native/agent/j13ps-agent.c
+#   gcc -std=gnu11 -DAGENT_ROOT='"/tmp/agentroot"' -DLOADER_PORT=19021 -DWATCH_SECONDS=1 -DSETTLE_SECONDS=6 -DBOOT_WINDOW_SECONDS=1000000000 -DSANDBOX_ROOT='"/tmp/agentroot/sandbox"' -o /tmp/j13ps-agent native/agent/j13ps-agent.c
 set -u
 AGENT=${AGENT:-/tmp/j13ps-agent}
 fail=0
@@ -151,7 +151,7 @@ contains "local quit" "$(curl -s -X POST $L/api/quit)" '"ok":true'
 sleep 0.3
 check "agent gone after quit" "$(curl -s -o /dev/null -w '%{http_code}' -m 1 $L/api/info)" 000
 
-# ---- J13 safe boot (built with SETTLE_SECONDS=2, BOOT_WINDOW_SECONDS large)
+# ---- J13 safe boot (built with SETTLE_SECONDS=6, BOOT_WINDOW_SECONDS large)
 D=/tmp/agentroot/ps5_autoloader
 boot_agent() { "$AGENT" < /dev/null > /dev/null 2>&1 & sleep 1.5; }   # no request lines = started by the autoloader
 quit_agent() { curl -s -X POST $L/api/quit > /dev/null; sleep 0.5; }
@@ -171,15 +171,16 @@ quit_agent
 boot_agent
 check "boot loads the list" "$(tr -d '\177' < /tmp/loaded.bin)" 'ELFa|ELFb|'
 contains "settling after boot" "$(curl -s $L/api/safe-boot)" '"phase":"settling"'
-sleep 3.5
+sleep 6.5
 contains "done after the settle time" "$(curl -s $L/api/safe-boot)" '"phase":"done","crashes":0'
 quit_agent
 # simulate a console that hung while loading b.elf, twice
 printf 'phase=booting\ncrashes=0\ncurrent=b.elf\nsuspect=\nat=0\n' > /tmp/agentroot/j13ps-hb/boot-state.txt
 : > /tmp/loaded.bin; boot_agent
-contains "one unfinished boot still loads" "$(curl -s $L/api/safe-boot)" '"crashes":1,"suspect":"b.elf"'
+ONE=$(curl -s $L/api/safe-boot)
+pkill -9 -f "^$AGENT\$" 2>/dev/null; sleep 0.5   # crash while settling (well inside SETTLE_SECONDS)
+contains "one unfinished boot still loads" "$ONE" '"crashes":1,"suspect":"b.elf"'
 check "loaded after one unfinished boot" "$(tr -d '\177' < /tmp/loaded.bin)" 'ELFa|ELFb|'
-pkill -9 -f "^$AGENT\$" 2>/dev/null; sleep 0.5   # crash while settling
 : > /tmp/loaded.bin; boot_agent
 contains "second unfinished boot: safe mode" "$(curl -s $L/api/safe-boot)" '"crashes":2,"suspect":"b.elf","safeMode":true'
 check "safe mode loads nothing" "$(cat /tmp/loaded.bin)" ''
