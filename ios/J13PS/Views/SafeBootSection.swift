@@ -45,7 +45,8 @@ struct SafeBootSection: View {
                     LabeledContent("Last boot", value: status.crashes > 0 ? "\(status.phase), \(status.crashes) unfinished" : status.phase)
                 }
             } else {
-                Text("Connect and pair to see J13 boot.").foregroundStyle(.secondary)
+                Text(model.isPaired ? "J13PS Agent 0.4 or newer is needed on the PS5 for J13 boot." : "Connect to the PS5 and pair this iPhone above to use J13 boot and backups.")
+                    .foregroundStyle(.secondary)
             }
         } header: {
             Text("Safe boot")
@@ -57,7 +58,9 @@ struct SafeBootSection: View {
             Button("Back up settings to Files") {
                 act { exportDoc = BackupDocument(text: try await model.client.backup()); exporting = true; return "" }
             }
+            .disabled(!model.isPaired)
             Button("Restore from a backup file") { importing = true }
+                .disabled(!model.isPaired)
             if !message.isEmpty { Text(message).font(.callout) }
         } header: {
             Text("Backup")

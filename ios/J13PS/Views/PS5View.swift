@@ -46,10 +46,12 @@ struct PS5View: View {
                             Text("The PIN is shown on the PS5 in J13PS > Settings > Phone app. It changes every time the agent starts; pairing is kept.")
                         }
                     } else {
-                        SafeBootSection()
                         Section { Button("Unpair this iPhone", role: .destructive) { model.unpair() } }
                     }
                 }
+
+                // Always shown, so the settings are easy to find; they need a paired PS5 to work.
+                SafeBootSection()
 
                 if !model.connectionMessage.isEmpty {
                     Section { Text(model.connectionMessage).font(.callout) }
