@@ -261,7 +261,11 @@ curl -s -X PUT --data-binary @/tmp/h2.elf "$L/api/payloads?name=hello.elf" > /de
 contains "pldmgr: update keeps .old" "$(curl -s $L/api/payloads | grep -o '"name":"local/hello"[^}]*')" '"hasOld":true'
 contains "pldmgr: rollback" "$(curl -s -X POST "$L/api/rollback?name=local/hello")" '"ok":true'
 check "pldmgr: rolled back" "$(tr -d '\177' < $PL/local/hello/hello.elf)" ELFh1
-check "pldmgr: repo payloads are not deleted" "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$L/api/payloads?name=repo/nanodns@abc")" 403
+check "pldmgr: elfldr is never deleted" "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$L/api/payloads?name=repo/elfldr@abc")" 403
+cp -r "$PL/repo/nanodns@abc" /tmp/nanodns-keep
+contains "pldmgr: delete a repository payload" "$(curl -s -X DELETE "$L/api/payloads?name=repo/nanodns@abc")" '"ok":true'
+check "pldmgr: its folder is gone too" "$(ls -d "$PL/repo/nanodns@abc" 2>/dev/null)" ''
+cp -r /tmp/nanodns-keep "$PL/repo/nanodns@abc"; rm -rf /tmp/nanodns-keep
 contains "pldmgr: delete a local payload" "$(curl -s -X DELETE "$L/api/payloads?name=local/hello")" '"ok":true'
 check "pldmgr: its folder is gone" "$(ls -d $PL/local/hello 2>/dev/null)" ''
 # J13 boot through Payload Manager: the part up to elfldr stays, the agent loads the rest

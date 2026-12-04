@@ -44,7 +44,7 @@ struct PayloadsView: View {
                     confirmDelete = nil
                 }
             } message: {
-                Text("The file is removed from the payload folder and from autoload.txt. This cannot be undone.")
+                Text("The payload is removed from the PS5 (with Payload Manager: its whole folder) and from autoload.txt. This cannot be undone; get it again from the Store or Payload Manager.")
             }
         }
     }
@@ -151,13 +151,17 @@ struct PayloadsView: View {
                     if row.file.hasOld == true {
                         Button("Roll back to the previous version") { Task { await model.rollback(name) } }
                     }
-                    // Repository payloads belong to Payload Manager (the agent refuses to delete them).
-                    if row.file.kind != "repo" && !essential {
+                    if !AutoloadFile.undeletable(name) {
                         Button("Delete", role: .destructive) { confirmDelete = name }
                     }
                 } label: { Image(systemName: "ellipsis.circle").font(.title3) }
             }
         }
         .padding(.vertical, 4)
+        .swipeActions(edge: .trailing) {
+            if !AutoloadFile.undeletable(name) {
+                Button("Delete", role: .destructive) { confirmDelete = name }
+            }
+        }
     }
 }

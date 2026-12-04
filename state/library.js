@@ -250,7 +250,7 @@ export function createLibrary({FileSystem, payloadDir, log = () => {}, now = () 
 
   function remove(name) {
     if (!validName(name)) throw new Error(`Not a payload: ${name}`);
-    if (pldmgr() && !name.startsWith('local/')) throw new Error('Repository payloads are removed in Payload Manager');
+    if (/elfldr|kstuff|j13ps-agent/i.test(name)) throw new Error(`${name} is part of the boot chain and is not deleted from here`);
     const path = pldmgr() ? `${dir()}/payloads/${name}` : `${dir()}/${name}`;
     if (autoloadOrder(autoloadLines()).includes(name)) setAutoload(name, false);
     FileSystem.removeTree(path);

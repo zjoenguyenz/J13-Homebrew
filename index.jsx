@@ -220,6 +220,7 @@ function DetailPage({store, id, onClose, onMessage}) {
 // The ELF loader and the agent: never unloaded, loaded again or deleted from here
 // (with Payload Manager they are ordinary autoload lines).
 const essential = name => /elfldr|j13ps-agent/i.test(name);
+const undeletable = name => /elfldr|kstuff|j13ps-agent/i.test(name);
 
 function PayloadRow({item, total, onLoad, onToggle, onMove, onDelete, onPin, onWatch, onRollback}) {
   const keep = essential(item.name);
@@ -239,7 +240,7 @@ function PayloadRow({item, total, onLoad, onToggle, onMove, onDelete, onPin, onW
         {keep ? null : <Button label={item.autoload ? 'Autoload: on' : 'Autoload: off'} onPress={() => onToggle(item.name, !item.autoload)} />}
         {item.autoload > 1 ? <Button label="Earlier" onPress={() => onMove(item.name, -1)} /> : null}
         {item.autoload && item.autoload < total ? <Button label="Later" onPress={() => onMove(item.name, 1)} /> : null}
-        {keep || item.kind === 'repo' ? null : <Button label="Delete" onPress={() => onDelete(item.name)} />}
+        {undeletable(item.name) ? null : <Button label="Delete" onPress={() => onDelete(item.name)} />}
       </View>
       <View className="flex-row gap-3">
         <Button label={item.pinned ? 'Unpin' : 'Pin to top'} onPress={() => onPin(item.name, !item.pinned)} />

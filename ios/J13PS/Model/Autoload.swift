@@ -31,6 +31,12 @@ struct AutoloadFile: Equatable, Sendable {
         return lower.contains("elfldr") || lower.contains("j13ps-agent")
     }
 
+    /// The boot chain: never deleted from the phone.
+    static func undeletable(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.contains("elfldr") || lower.contains("kstuff") || lower.contains("j13ps-agent")
+    }
+
     var order: [String] {
         lines.compactMap { if case .payload(let name) = $0.kind { return name } else { return nil } }
     }

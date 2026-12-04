@@ -52,7 +52,7 @@
 #ifndef LOADER_PORT
 #define LOADER_PORT 9021
 #endif
-#define AGENT_VERSION "0.5.0"
+#define AGENT_VERSION "0.5.1"
 #define DEFAULT_PORT 8891
 #define HB_DIR AGENT_ROOT "/j13ps-hb"
 #define DEFAULT_PAYLOAD_DIR AGENT_ROOT "/ps5_autoloader"
@@ -1565,7 +1565,9 @@ static void handle(int fd, int local) {
     }
     if (!strcmp(rq.method, "DELETE")) {
       if (!valid_payload_name(dir, name)) { reply_error(fd, 400, "missing or invalid ?name="); return; }
-      if (pldmgr_layout(dir) && strncmp(name, "local/", 6)) { reply_error(fd, 403, "repository payloads are removed in Payload Manager"); return; }
+      // The boot chain is never deleted from here (elfldr, kstuff, the agent itself).
+      char lname[160]; snprintf(lname, sizeof lname, "%s", name); lower(lname);
+      if (strstr(lname, "elfldr") || strstr(lname, "kstuff") || strstr(lname, "j13ps-agent")) { reply_error(fd, 403, "elfldr, kstuff and the agent are not deleted from here"); return; }
       char path[700];
       if (!payload_path(dir, name, path, sizeof path) || unlink(path)) { reply_error(fd, 404, "no such payload"); return; }
       if (pldmgr_layout(dir)) {   // the folder's own files, then the folder if nothing else is left

@@ -458,10 +458,14 @@ await test('Payload Manager: folder names, meta.json files, the default folder g
   assert.equal(items[0].file, 'kstuff-ng-1.0.2.elf'); assert.equal(items[0].autoload, 1);
   assert.equal(items[1].version, 'v0.28'); assert.equal(items[1].title, 'elfldr'); assert.equal(items[1].kind, 'repo');
   assert.deepEqual(lib.missing(), []);
-  assert.throws(() => lib.remove('repo/elfldr@e8'), /Payload Manager/);
-  lib.remove('local/kstuff-ng');
-  assert.ok(!fs.exists('/data/pldmgr/payloads/local/kstuff-ng'));
-  assert.equal(fs.readFile('/data/pldmgr/autoload.txt'), '!1000\nrepo/elfldr@e8\n');   // the wait belongs to the next payload
+  assert.throws(() => lib.remove('repo/elfldr@e8'), /boot chain/);
+  assert.throws(() => lib.remove('local/kstuff-ng'), /boot chain/);
+  // A repository payload the owner does not want: its whole folder goes, and its autoload line.
+  fs.mkdir('/data/pldmgr/payloads/repo/nanodns@e8'); fs.writeFile('/data/pldmgr/payloads/repo/nanodns@e8/nanodns.elf', 'N');
+  fs.writeFile('/data/pldmgr/autoload.txt', 'local/kstuff-ng\n!1000\nrepo/nanodns@e8\nrepo/elfldr@e8\n');
+  lib.remove('repo/nanodns@e8');
+  assert.ok(!fs.exists('/data/pldmgr/payloads/repo/nanodns@e8'));
+  assert.equal(fs.readFile('/data/pldmgr/autoload.txt'), 'local/kstuff-ng\nrepo/elfldr@e8\n');   // with its own wait line
 });
 
 await test('Payload Manager: a store download gets its own local folder with meta.json', async () => {
