@@ -1,6 +1,6 @@
 #!/bin/bash
 # HTTP test of J13PS Agent on Linux (built with AGENT_ROOT=/tmp/agentroot, LOADER_PORT=19021).
-#   gcc -std=gnu11 -DAGENT_ROOT='"/tmp/agentroot"' -DLOADER_PORT=19021 -o /tmp/j13ps-agent native/agent/j13ps-agent.c
+#   gcc -std=gnu11 -DAGENT_ROOT='"/tmp/agentroot"' -DLOADER_PORT=19021 -DWATCH_SECONDS=1 -DSETTLE_SECONDS=2 -DBOOT_WINDOW_SECONDS=1000000000 -DSANDBOX_ROOT='"/tmp/agentroot/sandbox"' -o /tmp/j13ps-agent native/agent/j13ps-agent.c
 set -u
 AGENT=${AGENT:-/tmp/j13ps-agent}
 fail=0
@@ -36,7 +36,7 @@ mkdir -p /tmp/agentroot/j13ps-hb; printf '{"firmware":"13.60"}' > /tmp/agentroot
 contains "local info is trusted" "$(curl -s $L/api/info)" '"paired":true'
 contains "info carries the firmware" "$(curl -s $L/api/info)" '"firmware":"13.60"'
 contains "remote info is not paired" "$(curl -s $R/api/info)" '"paired":false'
-printf 'ELFDATA-1234' > /tmp/p.elf
+printf '\177ELFDATA-1234' > /tmp/p.elf
 check "remote upload without token" "$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data-binary @/tmp/p.elf "$R/api/payloads?name=test.elf")" 401
 check "wrong PIN" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{"pin":"000000"}' $R/api/pair)" 403
 PIN=$(cat /tmp/agentroot/j13ps-hb/agent-pin.txt)
@@ -56,7 +56,12 @@ curl -s -H "$H" -X PUT --data-binary '{"test.elf":{"version":"v1"}}' $R/api/vers
 contains "versions round trip" "$(curl -s -H "$H" $R/api/versions)" '"v1"'
 contains "load" "$(curl -s -H "$H" -X POST "$R/api/load?name=test.elf")" '"ok":true'
 sleep 0.3
-check "the ELF loader got the file" "$(cat /tmp/loaded.bin)" 'ELFDATA-1234|'
+check "the ELF loader got the file" "$(tr -d '\177' < /tmp/loaded.bin)" 'ELFDATA-1234|'
+printf 'not an elf' > /tmp/bad.elf
+check "upload of a non-ELF .elf refused" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X PUT --data-binary @/tmp/bad.elf "$R/api/payloads?name=bad.elf")" 422
+printf 'not an elf' > /tmp/agentroot/ps5_autoloader/bad2.elf
+contains "load of a non-ELF .elf refused" "$(curl -s -H "$H" -X POST "$R/api/load?name=bad2.elf")" 'not an ELF'
+rm -f /tmp/agentroot/ps5_autoloader/bad2.elf
 contains "lua refused" "$(curl -s -H "$H" -X POST "$R/api/load?name=x.lua")" 'Lua'
 check "missing payload" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST "$R/api/load?name=nope.elf")" 502
 contains "delete" "$(curl -s -H "$H" -X DELETE "$R/api/payloads?name=test.elf")" '"ok":true'
@@ -68,7 +73,7 @@ check "remote cannot quit" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X 
 # work where coreutils is one multi-call binary).
 printf '#include <stdlib.h>\n#include <unistd.h>\nint main(int c, char **v) { sleep(c > 1 ? atoi(v[1]) : 60); return 0; }\n' > /tmp/sleeper.c
 cc -o /tmp/sleepy.elf /tmp/sleeper.c && cp /tmp/sleepy.elf /tmp/elfldr.elf && cp /tmp/sleepy.elf /tmp/notpayload
-printf 'x' > /tmp/agentroot/ps5_autoloader/sleepy.elf; printf 'x' > /tmp/agentroot/ps5_autoloader/elfldr.elf
+printf '\177ELFx' > /tmp/agentroot/ps5_autoloader/sleepy.elf; printf 'x' > /tmp/agentroot/ps5_autoloader/elfldr.elf
 /tmp/sleepy.elf 60 & SP=$!; /tmp/elfldr.elf 60 & EP=$!; /tmp/notpayload 60 & NP=$!
 sleep 0.3
 RUN=$(curl -s -H "$H" $R/api/running)
@@ -91,14 +96,14 @@ SHELF=$(curl -s -H "$H" $R/api/homebrew)
 contains "homebrew shelf" "$SHELF" '"titleId":"PPSA97510","name":"PSXS5"'
 
 # ---- boot profiles
-printf 'ELF2' > /tmp/p2.elf; curl -s -H "$H" -X PUT --data-binary @/tmp/p2.elf "$R/api/payloads?name=two.elf" > /dev/null
+printf '\177ELF2' > /tmp/p2.elf; curl -s -H "$H" -X PUT --data-binary @/tmp/p2.elf "$R/api/payloads?name=two.elf" > /dev/null
 contains "profile save" "$(curl -s -H "$H" -X PUT --data-binary $'# Choi game\n!100\ntwo.elf\n!100\nmissing.elf\n' "$R/api/profile?id=game")" '"ok":true'
 contains "profile list" "$(curl -s -H "$H" $R/api/profiles)" '"id":"game","name":"Choi game","payloads":2'
 : > /tmp/loaded.bin
 BOOT=$(curl -s -H "$H" -X POST "$R/api/boot?profile=game")
 contains "boot loads in order" "$BOOT" '"loaded":1,"failed":1'
 sleep 0.3
-check "boot reached the ELF loader" "$(cat /tmp/loaded.bin)" 'ELF2|'
+check "boot reached the ELF loader" "$(tr -d '\177' < /tmp/loaded.bin)" 'ELF2|'
 check "bad profile id" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST "$R/api/boot?profile=../x")" 400
 printf '!100\ntwo.elf\n' > /tmp/agentroot/ps5_autoloader/autoload.txt
 contains "run autoload.txt now" "$(curl -s -H "$H" -X POST "$R/api/boot?profile=autoload")" '"loaded":1,"failed":0'
@@ -106,14 +111,14 @@ contains "profile delete" "$(curl -s -H "$H" -X DELETE "$R/api/profile?id=game")
 
 
 # ---- rollback to the previous version
-printf 'V1' > /tmp/v1.elf; printf 'V2' > /tmp/v2.elf
+printf '\177ELFV1' > /tmp/v1.elf; printf '\177ELFV2' > /tmp/v2.elf
 curl -s -H "$H" -X PUT --data-binary @/tmp/v1.elf "$R/api/payloads?name=roll.elf" > /dev/null
 curl -s -H "$H" -X PUT --data-binary @/tmp/v2.elf "$R/api/payloads?name=roll.elf" > /dev/null
-contains "update keeps .old" "$(curl -s -H "$H" $R/api/payloads)" '"name":"roll.elf","size":2,'
+contains "update keeps .old" "$(curl -s -H "$H" $R/api/payloads)" '"name":"roll.elf","size":6,'
 contains "list shows hasOld" "$(curl -s -H "$H" $R/api/payloads | grep -o '"name":"roll.elf"[^}]*')" '"hasOld":true'
 contains "rollback" "$(curl -s -H "$H" -X POST "$R/api/rollback?name=roll.elf")" '"ok":true'
-check "rolled back to V1" "$(cat /tmp/agentroot/ps5_autoloader/roll.elf)" V1
-check "newer kept as .old" "$(cat /tmp/agentroot/ps5_autoloader/roll.elf.old)" V2
+check "rolled back to V1" "$(tr -d '\177' < /tmp/agentroot/ps5_autoloader/roll.elf)" ELFV1
+check "newer kept as .old" "$(tr -d '\177' < /tmp/agentroot/ps5_autoloader/roll.elf.old)" ELFV2
 check "rollback without .old" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST "$R/api/rollback?name=two.elf")" 404
 
 # ---- apply a profile to autoload.txt
@@ -124,7 +129,7 @@ check "autoload is the profile" "$(cat /tmp/agentroot/ps5_autoloader/autoload.tx
 check "old autoload kept as .bak" "$(cat /tmp/agentroot/ps5_autoloader/autoload.txt.bak)" OLDAUTO
 
 # ---- keep running: reload a watched payload that stopped, not one the user stopped
-printf 'x' > /tmp/agentroot/ps5_autoloader/sleepy.elf
+printf '\177ELFx' > /tmp/agentroot/ps5_autoloader/sleepy.elf
 curl -s -H "$H" -X PUT --data-binary $'sleepy.elf\n' $R/api/watch > /dev/null
 /tmp/sleepy.elf 60 & SP=$!
 sleep 2.5; : > /tmp/loaded.bin
@@ -145,5 +150,67 @@ check "pairing locks after 5 wrong PINs" "$(curl -s -o /dev/null -w '%{http_code
 contains "local quit" "$(curl -s -X POST $L/api/quit)" '"ok":true'
 sleep 0.3
 check "agent gone after quit" "$(curl -s -o /dev/null -w '%{http_code}' -m 1 $L/api/info)" 000
+
+# ---- J13 safe boot (built with SETTLE_SECONDS=2, BOOT_WINDOW_SECONDS large)
+D=/tmp/agentroot/ps5_autoloader
+boot_agent() { "$AGENT" < /dev/null > /dev/null 2>&1 & sleep 1.5; }   # no request lines = started by the autoloader
+quit_agent() { curl -s -X POST $L/api/quit > /dev/null; sleep 0.5; }
+printf '\177ELFa' > $D/a.elf; printf '\177ELFb' > $D/b.elf; printf '!100\na.elf\nb.elf\n' > $D/autoload.txt
+rm -f /tmp/agentroot/j13ps-hb/safe-boot.txt /tmp/agentroot/j13ps-hb/boot-state.txt $D/autoload.txt.j13bak
+printf 'AGENT1\n8891\n' | "$AGENT" > /dev/null 2>&1 & sleep 0.5
+check "safe boot needs the agent in the payload folder" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $L/api/safe-boot)" 409
+mkdir -p /tmp/agentroot/sandbox/PPSA99421_000/app0; printf '\177ELFagent' > /tmp/agentroot/sandbox/PPSA99421_000/app0/j13ps-agent.elf
+contains "safe boot on" "$(curl -s -X POST $L/api/safe-boot)" '"profile":"j13-boot"'
+check "autoload.txt is only the agent" "$(grep -v '^#' $D/autoload.txt)" 'j13ps-agent.elf'
+check "boot list kept as profile" "$(cat /tmp/agentroot/j13ps-hb/profiles/j13-boot.txt | tr '\n' '|')" '!100|a.elf|b.elf|'
+check "own autoload.txt backed up" "$(tr '\n' '|' < $D/autoload.txt.j13bak)" '!100|a.elf|b.elf|'
+contains "status enabled" "$(curl -s $L/api/safe-boot)" '"enabled":true'
+check "agent copied itself from the app into the payload folder" "$(tr -d '\177' < $D/j13ps-agent.elf)" 'ELFagent'
+quit_agent
+: > /tmp/loaded.bin
+boot_agent
+check "boot loads the list" "$(tr -d '\177' < /tmp/loaded.bin)" 'ELFa|ELFb|'
+contains "settling after boot" "$(curl -s $L/api/safe-boot)" '"phase":"settling"'
+sleep 3.5
+contains "done after the settle time" "$(curl -s $L/api/safe-boot)" '"phase":"done","crashes":0'
+quit_agent
+# simulate a console that hung while loading b.elf, twice
+printf 'phase=booting\ncrashes=0\ncurrent=b.elf\nsuspect=\nat=0\n' > /tmp/agentroot/j13ps-hb/boot-state.txt
+: > /tmp/loaded.bin; boot_agent
+contains "one unfinished boot still loads" "$(curl -s $L/api/safe-boot)" '"crashes":1,"suspect":"b.elf"'
+check "loaded after one unfinished boot" "$(tr -d '\177' < /tmp/loaded.bin)" 'ELFa|ELFb|'
+pkill -9 -f "^$AGENT\$" 2>/dev/null; sleep 0.5   # crash while settling
+: > /tmp/loaded.bin; boot_agent
+contains "second unfinished boot: safe mode" "$(curl -s $L/api/safe-boot)" '"crashes":2,"suspect":"b.elf","safeMode":true'
+check "safe mode loads nothing" "$(cat /tmp/loaded.bin)" ''
+contains "safe mode logged" "$(curl -s $L/api/watch-events)" 'boot list skipped after 2 unfinished boots; last payload loading: b.elf'
+contains "reset leaves safe mode" "$(curl -s -X POST $L/api/safe-boot/reset)" '"ok":true'
+contains "phase done after reset" "$(curl -s $L/api/safe-boot)" '"phase":"done","crashes":0,"suspect":"","safeMode":false'
+contains "safe boot off" "$(curl -s -X DELETE $L/api/safe-boot)" '"ok":true'
+check "autoload.txt gets the list back" "$(tr '\n' '|' < $D/autoload.txt)" '!100|a.elf|b.elf|'
+contains "status disabled" "$(curl -s $L/api/safe-boot)" '"enabled":false'
+
+# ---- backup / restore
+printf 'a.elf\n' > /tmp/agentroot/j13ps-hb/pins.txt
+printf '# Game\nb.elf\nghost.elf\n' > /tmp/agentroot/j13ps-hb/profiles/game.txt
+curl -s $L/api/backup > /tmp/backup.txt
+check "backup header" "$(head -1 /tmp/backup.txt)" 'J13PS-BACKUP 1'
+contains "backup has autoload" "$(cat /tmp/backup.txt)" $'=== autoload.txt\n|!100\n|a.elf\n|b.elf'
+contains "backup has a profile" "$(cat /tmp/backup.txt)" $'=== profiles/game.txt\n|# Game\n|b.elf'
+contains "backup has pins" "$(cat /tmp/backup.txt)" $'=== pins.txt\n|a.elf'
+case "$(cat /tmp/backup.txt)" in *"$PIN"*|*agent-tokens*) echo "FAIL backup leaks the PIN or tokens"; fail=1;; *) echo "ok   backup has no PIN or tokens";; esac
+printf 'changed\n' > $D/autoload.txt; rm -f /tmp/agentroot/j13ps-hb/profiles/game.txt /tmp/agentroot/j13ps-hb/pins.txt
+printf '\n=== ../../evil.txt\n|x\n' >> /tmp/backup.txt
+R2=$(curl -s -X POST --data-binary @/tmp/backup.txt $L/api/restore)
+contains "restore ok" "$R2" '"ok":true'
+contains "restore skips names outside the whitelist" "$R2" '"skipped":1'
+check "autoload restored" "$(tr '\n' '|' < $D/autoload.txt)" '!100|a.elf|b.elf|'
+check "profile restored" "$(tr '\n' '|' < /tmp/agentroot/j13ps-hb/profiles/game.txt)" '# Game|b.elf|ghost.elf|'
+check "pins restored" "$(cat /tmp/agentroot/j13ps-hb/pins.txt)" 'a.elf'
+check "nothing written outside" "$(ls /tmp/agentroot/evil.txt /tmp/evil.txt 2>/dev/null)" ''
+check "pre-restore copy kept" "$(ls /tmp/agentroot/j13ps-hb/backups/ | grep -c pre-restore)" 1
+check "not a backup refused" "$(curl -s -o /dev/null -w '%{http_code}' -X POST --data-binary 'hello' $L/api/restore)" 400
+quit_agent
+
 kill $LOADER 2>/dev/null
 exit $fail

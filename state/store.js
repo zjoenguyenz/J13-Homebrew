@@ -16,7 +16,7 @@
 import {createGitHub} from './github.js';
 import {BUILTIN_SOURCES, mergeSources, parseSourcesText} from './sources.js';
 import {DEFAULT_FEEDS, parseFeed, parseFirmwareRange, compatibility} from './feeds.js';
-import {pickRelease, pickAsset, rankAssets, actionKind, safeFileName, kindOf, formatBytes} from './assets.js';
+import {pickRelease, pickAsset, rankAssets, actionKind, safeFileName, kindOf, formatBytes, normalizeSha256} from './assets.js';
 
 export const ROOT = '/data/j13ps-hb';
 const STATE_PATH = `${ROOT}/state.json`;
@@ -131,7 +131,7 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
     return {
       tag: item.version || 'latest', name: item.name, publishedAt: item.updated || '', prerelease: false, draft: false,
       notes: item.description || '',
-      assets: [{name: item.filename, size: null, url: item.url, downloads: 0}],
+      assets: [{name: item.filename, size: null, url: item.url, downloads: 0, sha256: normalizeSha256(item.checksum)}],
     };
   }
 
@@ -235,7 +235,7 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
         changed();
         try {
           const result = await github.releases(source.repo, cached?.error ? null : cached);
-          state.cache[source.id] = {repo: source.repo, etag: result.etag, releases: result.releases, fetchedAt: now(), error: null};
+          state.cache[source.id] = {repo: source.repo, etag: result.etag, releases: result.releases, schema: result.schema, fetchedAt: now(), error: null};
           if (!result.notModified) updated++;
         } catch (error) {
           failed++;
@@ -290,7 +290,7 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
       sourceId: id,
       name: current.source.name,
       tag: current.release.tag,
-      asset: {name: asset.name, size: asset.size, url: asset.url, kind: asset.kind || kindOf(asset.name)},
+      asset: {name: asset.name, size: asset.size, url: asset.url, kind: asset.kind || kindOf(asset.name), sha256: normalizeSha256(asset.sha256)},
       kind: actionKind(asset, current.source),
       saveAs: current.source.saveAs || null,
       loadAfter: !!loadAfter,
@@ -416,19 +416,32 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
     job.message = 'Downloading';
     changed();
     log('[store] job', job.id, 'download', job.asset.name, formatBytes(job.asset.size));
+    // Integrity: when the publisher's SHA-256 is known (GitHub release digest
+    // or a feed checksum) the downloader verifies the whole file before it is
+    // published, so a corrupted or tampered payload never reaches the folder.
+    job.verified = !!job.asset.sha256;
     const download = Downloads.enqueue({
       url: job.asset.url,
       destination: file,
       rejectHtml: true,
       connections: 4,
       ...(job.asset.size ? {expectedBytes: job.asset.size} : {}),
+      ...(job.asset.sha256 ? {sha256: job.asset.sha256} : {}),
     });
-    await rideTask(download, snapshot => {
-      job.written = snapshot.completedBytes || snapshot.written || job.written;
-      job.total = snapshot.total ?? job.total;
-      job.speed = snapshot.bytesPerSecond || 0;
-      if (snapshot.state === 'verifying') job.message = 'Verifying';
-    });
+    try {
+      await rideTask(download, snapshot => {
+        job.written = snapshot.completedBytes || snapshot.written || job.written;
+        job.total = snapshot.total ?? job.total;
+        job.speed = snapshot.bytesPerSecond || 0;
+        if (snapshot.state === 'verifying') job.message = 'Verifying checksum';
+      });
+    } catch (error) {
+      if (job.asset.sha256 && /sha|hash|digest|checksum|mismatch|integrity/i.test(error.message || '')) {
+        await removeQuietly(folder);
+        throw new Error('The file does not match the publisher\'s SHA-256, so it was not installed. Try again later.');
+      }
+      throw error;
+    }
     job.written = job.total || job.written;
     log('[store] job', job.id, 'downloaded');
 
@@ -463,7 +476,7 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
     job.state = 'done';
     job.target = target;
     job.message = target === 'installed' ? 'Installed' : `Saved to ${target}${job.loaded ? ' and loaded' : job.loadError ? ` (load failed: ${job.loadError})` : ''}`;
-    state.installed[job.sourceId] = {tag: job.tag, asset: job.asset.name, kind: job.kind, target, at: now()};
+    state.installed[job.sourceId] = {tag: job.tag, asset: job.asset.name, kind: job.kind, target, verified: !!job.verified, at: now()};
     persist();
     log('[store] job', job.id, 'done ->', target);
     notify(`${job.name} ${job.tag}`, job.message);

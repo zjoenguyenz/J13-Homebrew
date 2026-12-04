@@ -51,7 +51,7 @@
 #ifndef LOADER_PORT
 #define LOADER_PORT 9021
 #endif
-#define AGENT_VERSION "0.3.0"
+#define AGENT_VERSION "0.4.0"
 #define DEFAULT_PORT 8891
 #define HB_DIR AGENT_ROOT "/j13ps-hb"
 #define DEFAULT_PAYLOAD_DIR AGENT_ROOT "/ps5_autoloader"
@@ -65,6 +65,16 @@
 #define PINS_PATH HB_DIR "/pins.txt"
 #define HOMEBREW_DIR AGENT_ROOT "/homebrew"
 #define STATE_PATH HB_DIR "/state.json"
+#define SAFEBOOT_PATH HB_DIR "/safe-boot.txt"
+#define BOOTSTATE_PATH HB_DIR "/boot-state.txt"
+#define AGENT_FILE "j13ps-agent.elf"
+#define SAFE_CRASHES 2
+#ifndef SETTLE_SECONDS
+#define SETTLE_SECONDS 90
+#endif
+#ifndef BOOT_WINDOW_SECONDS
+#define BOOT_WINDOW_SECONDS 300
+#endif
 #define MAX_UPLOAD (64L * 1024 * 1024)
 #define MAX_TEXT (256 * 1024)
 #define MAX_TOKENS 8
@@ -76,7 +86,8 @@ static char g_pin[8];
 static char g_ip[INET_ADDRSTRLEN] = "0.0.0.0";
 static int g_port = DEFAULT_PORT;
 static int g_bad_pins = 0;
-static void user_stopped(const char *file);
+static void user_stopped(const char *file, int pid);
+static void watch_event(const char *line);
 
 // ---------------------------------------------------------------- small helpers
 static int write_all(int fd, const void *buf, size_t n) {
@@ -267,9 +278,30 @@ static int new_token(char *out) {
 }
 
 // ---------------------------------------------------------------- actions
+// A ".elf" file must start with the ELF magic; anything else is a damaged or
+// wrong download, and the loader is never handed it. (".bin" is not checked:
+// some loaders accept raw payloads under that extension.)
+static int elf_name(const char *name) {
+  size_t n = strlen(name);
+  return n > 4 && !strcasecmp(name + n - 4, ".elf");
+}
+
+static int elf_magic_ok(const unsigned char *head, size_t n) {
+  return n >= 4 && head[0] == 0x7F && head[1] == 'E' && head[2] == 'L' && head[3] == 'F';
+}
+
 static int load_payload(const char *path, char *err, size_t errcap) {
   int file = open(path, O_RDONLY);
   if (file < 0) { snprintf(err, errcap, "cannot open %s", path); return -1; }
+  if (elf_name(path)) {
+    unsigned char head[4]; ssize_t hn = read(file, head, sizeof head);
+    if (!elf_magic_ok(head, hn > 0 ? (size_t)hn : 0)) {
+      snprintf(err, errcap, "%s is not an ELF file (damaged download?)", strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
+      close(file);
+      return -1;
+    }
+    lseek(file, 0, SEEK_SET);
+  }
   int s = socket(AF_INET, SOCK_STREAM, 0);
   struct sockaddr_in a; memset(&a, 0, sizeof a);
   a.sin_family = AF_INET; a.sin_port = htons(LOADER_PORT); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -447,7 +479,7 @@ static int stop_payload(int pid, char *err, size_t errcap) {
       return 403;
     }
     if (kill(pid, SIGKILL)) { snprintf(err, errcap, "cannot stop process %d (%s)", pid, strerror(errno)); return 500; }
-    user_stopped(file);
+    user_stopped(file, pid);
     return 200;
   }
   snprintf(err, errcap, "no process %d", pid);
@@ -606,6 +638,245 @@ static void run_profile(int fd, const char *id) {
 }
 
 
+// ---------------------------------------------------------------- safe boot
+// Opt-in "J13 boot": autoload.txt holds only j13ps-agent.elf, and the agent
+// loads the boot list itself, journaling each step in boot-state.txt. A boot
+// that never reached "done" (the console hung or crashed while loading, or
+// within SETTLE_SECONDS after) counts as unfinished; after SAFE_CRASHES
+// unfinished boots in a row the agent skips the list (safe mode), keeps the
+// payload that was loading as the suspect, and waits for the owner.
+typedef struct { char phase[16]; int crashes; char current[128]; char suspect[128]; long at; } bootstate_t;
+static bootstate_t g_boot;
+static time_t g_settle_until = 0;
+
+static void boot_read(bootstate_t *b) {
+  memset(b, 0, sizeof *b);
+  snprintf(b->phase, sizeof b->phase, "done");
+  char *text = read_file(BOOTSTATE_PATH, 4096, 0);
+  if (!text) return;
+  char *save = 0;
+  for (char *line = strtok_r(text, "\n", &save); line; line = strtok_r(0, "\n", &save)) {
+    char *eq = strchr(line, '=');
+    if (!eq) continue;
+    *eq = 0; const char *v = eq + 1;
+    if (!strcmp(line, "phase")) snprintf(b->phase, sizeof b->phase, "%.15s", v);
+    else if (!strcmp(line, "crashes")) b->crashes = atoi(v);
+    else if (!strcmp(line, "current")) snprintf(b->current, sizeof b->current, "%.127s", v);
+    else if (!strcmp(line, "suspect")) snprintf(b->suspect, sizeof b->suspect, "%.127s", v);
+    else if (!strcmp(line, "at")) b->at = atol(v);
+  }
+  free(text);
+}
+
+static void boot_write(const bootstate_t *b) {
+  char text[600];
+  int n = snprintf(text, sizeof text, "phase=%s\ncrashes=%d\ncurrent=%s\nsuspect=%s\nat=%ld\n",
+                   b->phase, b->crashes, b->current, b->suspect, (long)time(0));
+  mkdirs(HB_DIR);
+  write_file_atomic(BOOTSTATE_PATH, text, (size_t)n, 0644);
+}
+
+static int safe_boot_profile(char *id, size_t cap) {
+  char *text = read_file(SAFEBOOT_PATH, 128, 0);
+  if (!text) return 0;
+  text[strcspn(text, "\r\n ")] = 0;
+  int ok = valid_profile_id(text) && strcmp(text, "autoload");
+  if (ok) snprintf(id, cap, "%s", text);
+  free(text);
+  return ok;
+}
+
+static double uptime_seconds(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 1e9;
+  return (double)ts.tv_sec;
+}
+
+// Called once at agent start when the agent was started by the autoloader
+// (not by the app): runs the J13 boot list with the journal.
+static void safe_boot_run(void) {
+  char id[40];
+  if (!safe_boot_profile(id, sizeof id)) return;
+  if (uptime_seconds() > BOOT_WINDOW_SECONDS) return;  // started by hand later, not at boot
+  boot_read(&g_boot);
+  char line[400];
+  if (strcmp(g_boot.phase, "done") && strcmp(g_boot.phase, "safe")) {
+    g_boot.crashes++;
+    snprintf(g_boot.suspect, sizeof g_boot.suspect, "%s", g_boot.current);
+  } else if (!strcmp(g_boot.phase, "done")) {
+    g_boot.crashes = 0;
+    g_boot.suspect[0] = 0;
+  }
+  if (!strcmp(g_boot.phase, "safe") || g_boot.crashes >= SAFE_CRASHES) {
+    snprintf(g_boot.phase, sizeof g_boot.phase, "safe");
+    boot_write(&g_boot);
+    snprintf(line, sizeof line, "safe boot: boot list skipped after %d unfinished boots%s%.127s",
+             g_boot.crashes, g_boot.suspect[0] ? "; last payload loading: " : "", g_boot.suspect);
+    watch_event(line);
+    return;
+  }
+  char dir[256], path[512];
+  payload_dir(dir, sizeof dir);
+  snprintf(path, sizeof path, "%s/%s.txt", PROFILES_DIR, id);
+  char *text = read_file(path, 64 * 1024, 0);
+  if (!text) { watch_event("safe boot: boot profile missing, nothing loaded"); return; }
+  snprintf(g_boot.phase, sizeof g_boot.phase, "booting");
+  g_boot.current[0] = 0;
+  boot_write(&g_boot);
+  long waited = 0;
+  int ok = 0, failed = 0;
+  char *save = 0;
+  for (char *l = strtok_r(text, "\n", &save); l; l = strtok_r(0, "\n", &save)) {
+    while (*l == ' ' || *l == '\t') l++;
+    l[strcspn(l, "\r")] = 0;
+    if (!l[0] || l[0] == '#' || l[0] == '@') continue;
+    if (l[0] == '!') {
+      long ms = atol(l + 1);
+      if (ms > 0 && ms <= 30000 && waited + ms <= 50000) { usleep((useconds_t)ms * 1000); waited += ms; }
+      continue;
+    }
+    if (!strcasecmp(l, AGENT_FILE) || !valid_name(l) || !strrchr(l, '.') || !strcasecmp(strrchr(l, '.'), ".lua")) continue;
+    snprintf(g_boot.current, sizeof g_boot.current, "%.127s", l);
+    boot_write(&g_boot);  // journaled BEFORE the load: a hang here names the suspect
+    char fp[512], err[200];
+    snprintf(fp, sizeof fp, "%s/%s", dir, l);
+    if (load_payload(fp, err, sizeof err)) { failed++; snprintf(line, sizeof line, "safe boot: %.127s failed: %.200s", l, err); watch_event(line); }
+    else ok++;
+  }
+  free(text);
+  snprintf(g_boot.phase, sizeof g_boot.phase, "settling");
+  boot_write(&g_boot);
+  g_settle_until = time(0) + SETTLE_SECONDS;
+  snprintf(line, sizeof line, "safe boot: loaded %d, failed %d", ok, failed);
+  watch_event(line);
+}
+
+static void safe_boot_tick(void) {
+  if (!g_settle_until || time(0) < g_settle_until) return;
+  g_settle_until = 0;
+  boot_read(&g_boot);
+  if (!strcmp(g_boot.phase, "settling")) {
+    snprintf(g_boot.phase, sizeof g_boot.phase, "done");
+    g_boot.crashes = 0;
+    g_boot.current[0] = 0;
+    boot_write(&g_boot);
+  }
+}
+
+static void safe_boot_status(int fd) {
+  char id[40] = "", dir[256], path[520];
+  int enabled = safe_boot_profile(id, sizeof id);
+  boot_read(&g_boot);
+  payload_dir(dir, sizeof dir);
+  snprintf(path, sizeof path, "%s/%s", dir, AGENT_FILE);
+  struct stat st;
+  int agent_in_folder = !stat(path, &st) && S_ISREG(st.st_mode);
+  char eid[90], ep[40], es[300];
+  json_escape(eid, sizeof eid, id); json_escape(ep, sizeof ep, g_boot.phase); json_escape(es, sizeof es, g_boot.suspect);
+  char body[700];
+  snprintf(body, sizeof body,
+           "{\"enabled\":%s,\"profile\":\"%s\",\"phase\":\"%s\",\"crashes\":%d,\"suspect\":\"%s\",\"safeMode\":%s,\"agentInFolder\":%s,\"limit\":%d}",
+           enabled ? "true" : "false", eid, ep, g_boot.crashes, es, !strcmp(g_boot.phase, "safe") ? "true" : "false",
+           agent_in_folder ? "true" : "false", SAFE_CRASHES);
+  reply_json(fd, 200, body);
+}
+
+// The app's files are mounted at /mnt/sandbox/<TITLE>_000/app0 while it runs
+// (TO VERIFY on the console). The app cannot copy a binary file itself (its
+// FileSystem is text only), so the agent copies its own ELF into the payload
+// folder, where the autoloader can start it.
+#ifndef SANDBOX_ROOT
+#define SANDBOX_ROOT "/mnt/sandbox"
+#endif
+static int copy_file(const char *from, const char *to) {
+  int in = open(from, O_RDONLY);
+  if (in < 0) return -1;
+  char part[600]; snprintf(part, sizeof part, "%s.part", to);
+  int out = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0777);
+  if (out < 0) { close(in); return -1; }
+  char buf[65536]; ssize_t r; int ok = 1;
+  while ((r = read(in, buf, sizeof buf)) > 0) if (write_all(out, buf, (size_t)r)) { ok = 0; break; }
+  ok = ok && r == 0 && fsync(out) == 0;
+  close(in); close(out);
+  if (!ok || rename(part, to)) { unlink(part); return -1; }
+  chmod(to, 0777);
+  return 0;
+}
+
+static int install_self(const char *dir) {
+  char to[600]; snprintf(to, sizeof to, "%s/%s", dir, AGENT_FILE);
+  DIR *d = opendir(SANDBOX_ROOT);
+  if (!d) return -1;
+  struct dirent *e; int rc = -1;
+  while (rc && (e = readdir(d))) {
+    if (e->d_name[0] == '.') continue;
+    char from[600]; struct stat st;
+    snprintf(from, sizeof from, "%s/%s/app0/%s", SANDBOX_ROOT, e->d_name, AGENT_FILE);
+    if (stat(from, &st) || !S_ISREG(st.st_mode)) continue;
+    unsigned char head[4] = {0}; int f = open(from, O_RDONLY);
+    if (f < 0) continue;
+    ssize_t hn = read(f, head, 4); close(f);
+    if (!elf_magic_ok(head, hn > 0 ? (size_t)hn : 0)) continue;
+    rc = copy_file(from, to);
+  }
+  closedir(d);
+  return rc;
+}
+
+// Turn J13 boot on: the boot list (a profile, or the current autoload.txt) is
+// kept as profile "j13-boot", autoload.txt becomes just the agent (the old
+// file is kept once as autoload.txt.j13bak).
+static void safe_boot_enable(int fd, const char *dir, const char *id) {
+  char path[520], al[520], bak[530], prof[520];
+  snprintf(path, sizeof path, "%s/%s", dir, AGENT_FILE);
+  struct stat st;
+  if ((stat(path, &st) || !S_ISREG(st.st_mode)) && install_self(dir)) {
+    reply_error(fd, 409, "turn this on while the J13PS app is open on the PS5 (the agent copies j13ps-agent.elf from it into the payload folder)");
+    return;
+  }
+  snprintf(al, sizeof al, "%s/autoload.txt", dir);
+  snprintf(bak, sizeof bak, "%s.j13bak", al);
+  char src[520];
+  if (!strcmp(id, "autoload")) snprintf(src, sizeof src, "%s", al);
+  else snprintf(src, sizeof src, "%s/%s.txt", PROFILES_DIR, id);
+  size_t len = 0;
+  char *list = read_file(src, 64 * 1024, &len);
+  if (!list) { reply_error(fd, 404, "no such profile"); return; }
+  char id_now[40];
+  if (!strcmp(id, "autoload") && safe_boot_profile(id_now, sizeof id_now)) { free(list); reply_error(fd, 409, "J13 boot is already on"); return; }
+  mkdirs(PROFILES_DIR);
+  snprintf(prof, sizeof prof, "%s/j13-boot.txt", PROFILES_DIR);
+  if (strcmp(id, "j13-boot") && write_file_atomic(prof, list, len, 0644)) { free(list); reply_error(fd, 500, "cannot save the boot list"); return; }
+  free(list);
+  if (stat(bak, &st)) {  // keep the owner's own autoload.txt once
+    size_t blen = 0; char *prev = read_file(al, 64 * 1024, &blen);
+    if (prev) { write_file_atomic(bak, prev, blen, 0777); free(prev); }
+  }
+  const char *only_agent = "# J13 boot: J13PS Agent loads the boot list (profile j13-boot) itself.\n" AGENT_FILE "\n";
+  if (write_file_atomic(al, only_agent, strlen(only_agent), 0777)) { reply_error(fd, 500, "cannot write autoload.txt"); return; }
+  write_file_atomic(SAFEBOOT_PATH, "j13-boot\n", 9, 0644);
+  memset(&g_boot, 0, sizeof g_boot);
+  snprintf(g_boot.phase, sizeof g_boot.phase, "done");
+  boot_write(&g_boot);
+  reply_json(fd, 200, "{\"ok\":true,\"profile\":\"j13-boot\"}");
+}
+
+// Turn J13 boot off: autoload.txt gets the boot list back (minus the agent
+// line), so the autoloader loads exactly what J13 boot was loading.
+static void safe_boot_disable(int fd, const char *dir) {
+  char id[40], prof[520], al[520];
+  if (!safe_boot_profile(id, sizeof id)) { reply_json(fd, 200, "{\"ok\":true}"); return; }
+  snprintf(prof, sizeof prof, "%s/%s.txt", PROFILES_DIR, id);
+  snprintf(al, sizeof al, "%s/autoload.txt", dir);
+  size_t len = 0;
+  char *list = read_file(prof, 64 * 1024, &len);
+  if (!list) { reply_error(fd, 500, "the boot list is missing; autoload.txt was left as it is"); return; }
+  if (write_file_atomic(al, list, len, 0777)) { free(list); reply_error(fd, 500, "cannot write autoload.txt"); return; }
+  free(list);
+  unlink(SAFEBOOT_PATH);
+  reply_json(fd, 200, "{\"ok\":true}");
+}
+
 // ---------------------------------------------------------------- rollback
 // "<name>.old" is the copy an update kept. Rolling back swaps the two, so a second
 // rollback returns to the newer file.
@@ -634,6 +905,7 @@ static watch_t g_watch[MAX_WATCH];
 static int g_nwatch = 0;
 static time_t g_watch_mtime = 0;
 static char g_user_stopped[MAX_WATCH][128];
+static int g_user_stopped_pid[MAX_WATCH];
 static int g_nstopped = 0;
 
 static void watch_event(const char *line) {
@@ -679,9 +951,12 @@ static void watch_reload_config(void) {
   g_nwatch = n;
 }
 
-static void user_stopped(const char *file) {
-  for (int i = 0; i < g_nstopped; i++) if (!strcmp(g_user_stopped[i], file)) return;
-  if (g_nstopped < MAX_WATCH) snprintf(g_user_stopped[g_nstopped++], 128, "%.127s", file);
+// The stopped pid is kept with the mark: a killed process can still be listed
+// for a moment (until it is reaped), and that must not count as "running again"
+// - otherwise the mark was cleared and the watchdog reloaded what the user stopped.
+static void user_stopped(const char *file, int pid) {
+  for (int i = 0; i < g_nstopped; i++) if (!strcmp(g_user_stopped[i], file)) { g_user_stopped_pid[i] = pid; return; }
+  if (g_nstopped < MAX_WATCH) { g_user_stopped_pid[g_nstopped] = pid; snprintf(g_user_stopped[g_nstopped++], 128, "%.127s", file); }
 }
 
 static void watch_tick(void) {
@@ -691,14 +966,19 @@ static void watch_tick(void) {
   static proc_t procs[2048];
   int n = list_procs(procs, 2048);
   for (int w = 0; w < g_nwatch; w++) {
-    int running = 0;
+    int running = 0, running_pid = 0;
     for (int i = 0; i < n && !running; i++) {
       char file[256];
-      if (payload_for(procs[i].name, dir, file, sizeof file) && !strcmp(file, g_watch[w].name)) running = 1;
+      if (payload_for(procs[i].name, dir, file, sizeof file) && !strcmp(file, g_watch[w].name)) { running = 1; running_pid = procs[i].pid; }
     }
     if (running) {
-      g_watch[w].seen = 1;
-      for (int i = 0; i < g_nstopped; i++) if (!strcmp(g_user_stopped[i], g_watch[w].name)) { g_user_stopped[i][0] = 0; }
+      int lingering = 0;
+      for (int i = 0; i < g_nstopped; i++) {
+        if (strcmp(g_user_stopped[i], g_watch[w].name)) continue;
+        if (g_user_stopped_pid[i] == running_pid) lingering = 1;          // the stopped process, not yet reaped
+        else g_user_stopped[i][0] = 0;                                    // started again: watch it again
+      }
+      if (!lingering) g_watch[w].seen = 1;
       continue;
     }
     if (!g_watch[w].seen) continue;
@@ -764,6 +1044,12 @@ static void handle_upload(int fd, request_t *rq, const char *name) {
   ok = ok && got == (size_t)rq->length && fsync(out) == 0;
   close(out);
   if (!ok) { unlink(part); reply_error(fd, 500, "upload incomplete"); return; }
+  if (elf_name(name)) {
+    unsigned char head[4] = {0}; size_t hn = 0;
+    int chk = open(part, O_RDONLY);
+    if (chk >= 0) { ssize_t r2 = read(chk, head, sizeof head); hn = r2 > 0 ? (size_t)r2 : 0; close(chk); }
+    if (!elf_magic_ok(head, hn)) { unlink(part); reply_error(fd, 422, "not an ELF file (damaged download?)"); return; }
+  }
   // An update keeps the replaced file once as "<name>.old" (one tap rolls back).
   struct stat prev; char old[530];
   snprintf(old, sizeof old, "%s.old", path);
@@ -774,6 +1060,167 @@ static void handle_upload(int fd, request_t *rq, const char *name) {
   json_escape(esc, sizeof esc, name);
   snprintf(body, sizeof body, "{\"ok\":true,\"name\":\"%s\",\"size\":%ld}", esc, rq->length);
   reply_json(fd, 200, body);
+}
+
+// ---------------------------------------------------------------- backup / restore
+// One text file with the owner's configuration (never the pairing PIN or
+// tokens, never payload binaries):
+//   J13PS-BACKUP 1
+//   === autoload.txt          (sections: name, then each line prefixed by "|")
+//   |!1000
+//   |ftpsrv.elf
+// Restore writes only whitelisted names, keeps the current state first as
+// backups/pre-restore-<time>.txt, and reports payloads the lists name but the
+// folder lacks (to reinstall from the store).
+typedef struct { char *p; size_t n, cap; int bad; } sbuf_t;
+static void sb_add(sbuf_t *b, const char *s, size_t n) {
+  if (b->bad) return;
+  if (b->n + n + 1 > b->cap) {
+    size_t cap = b->cap ? b->cap * 2 : 16384;
+    while (cap < b->n + n + 1) cap *= 2;
+    char *np = realloc(b->p, cap);
+    if (!np) { b->bad = 1; return; }
+    b->p = np; b->cap = cap;
+  }
+  memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
+}
+static void sb_str(sbuf_t *b, const char *s) { sb_add(b, s, strlen(s)); }
+
+static void backup_section(sbuf_t *b, const char *name, const char *path) {
+  size_t len = 0;
+  char *text = read_file(path, 256 * 1024, &len);
+  if (!text) return;
+  sb_str(b, "=== "); sb_str(b, name); sb_str(b, "\n");
+  char *line = text;
+  while (line && *line) {
+    char *nl = strchr(line, '\n');
+    size_t ln = nl ? (size_t)(nl - line) : strlen(line);
+    if (ln && line[ln - 1] == '\r') ln--;
+    sb_str(b, "|"); sb_add(b, line, ln); sb_str(b, "\n");
+    line = nl ? nl + 1 : 0;
+  }
+  free(text);
+}
+
+static char *backup_text(size_t *len) {
+  char dir[256], path[600];
+  payload_dir(dir, sizeof dir);
+  sbuf_t b = {0};
+  char head[120];
+  snprintf(head, sizeof head, "J13PS-BACKUP 1\n# created %ld by J13PS Agent %s\n", (long)time(0), AGENT_VERSION);
+  sb_str(&b, head);
+  snprintf(path, sizeof path, "%s/autoload.txt", dir); backup_section(&b, "autoload.txt", path);
+  snprintf(path, sizeof path, "%s/autoload.txt.j13bak", dir); backup_section(&b, "autoload.txt.j13bak", path);
+  backup_section(&b, "pins.txt", PINS_PATH);
+  backup_section(&b, "watch.txt", WATCH_PATH);
+  backup_section(&b, "payload-versions.json", VERSIONS_PATH);
+  backup_section(&b, "safe-boot.txt", SAFEBOOT_PATH);
+  DIR *d = opendir(PROFILES_DIR);
+  if (d) {
+    struct dirent *e;
+    while ((e = readdir(d))) {
+      size_t n = strlen(e->d_name);
+      if (n < 5 || n - 4 >= 40 || strcmp(e->d_name + n - 4, ".txt")) continue;
+      char id[40]; memcpy(id, e->d_name, n - 4); id[n - 4] = 0;
+      if (!valid_profile_id(id)) continue;
+      char name[60]; snprintf(name, sizeof name, "profiles/%s.txt", id);
+      snprintf(path, sizeof path, "%s/%s", PROFILES_DIR, e->d_name);
+      backup_section(&b, name, path);
+    }
+    closedir(d);
+  }
+  if (b.bad) { free(b.p); return 0; }
+  *len = b.n;
+  return b.p;
+}
+
+// Where a section name may be written; 0 = not allowed.
+static int restore_target(const char *name, const char *dir, char *out, size_t cap) {
+  if (!strcmp(name, "autoload.txt") || !strcmp(name, "autoload.txt.j13bak")) { snprintf(out, cap, "%s/%s", dir, name); return 1; }
+  if (!strcmp(name, "pins.txt")) { snprintf(out, cap, "%s", PINS_PATH); return 1; }
+  if (!strcmp(name, "watch.txt")) { snprintf(out, cap, "%s", WATCH_PATH); return 1; }
+  if (!strcmp(name, "payload-versions.json")) { snprintf(out, cap, "%s", VERSIONS_PATH); return 1; }
+  if (!strcmp(name, "safe-boot.txt")) { snprintf(out, cap, "%s", SAFEBOOT_PATH); return 1; }
+  if (!strncmp(name, "profiles/", 9)) {
+    size_t n = strlen(name + 9);
+    if (n < 5 || n - 4 >= 40 || strcmp(name + 9 + n - 4, ".txt")) return 0;
+    char id[40]; memcpy(id, name + 9, n - 4); id[n - 4] = 0;
+    if (!valid_profile_id(id)) return 0;
+    snprintf(out, cap, "%s/%s.txt", PROFILES_DIR, id);
+    return 1;
+  }
+  return 0;
+}
+
+static void handle_restore(int fd, request_t *rq) {
+  int status = 0;
+  char *body = read_body(fd, rq, 1024 * 1024, &status);
+  if (!body) { reply_error(fd, status, "backup too large or incomplete"); return; }
+  if (strncmp(body, "J13PS-BACKUP 1\n", 15)) { free(body); reply_error(fd, 400, "not a J13PS backup"); return; }
+  char dir[256]; payload_dir(dir, sizeof dir);
+  // Keep the current state first.
+  size_t blen = 0; char *cur = backup_text(&blen);
+  if (cur) {
+    char bp[200]; mkdirs(HB_DIR "/backups");
+    snprintf(bp, sizeof bp, HB_DIR "/backups/pre-restore-%ld.txt", (long)time(0));
+    write_file_atomic(bp, cur, blen, 0644);
+    free(cur);
+  }
+  mkdirs(PROFILES_DIR); mkdirs(dir);
+  int restored = 0, skipped = 0;
+  sbuf_t content = {0};
+  char target[600] = "";
+  int have = 0;
+  char *save = 0;
+  // A trailing sentinel flushes the last section.
+  for (char *line = strtok_r(body + 15, "\n", &save);; line = strtok_r(0, "\n", &save)) {
+    int header = line && !strncmp(line, "=== ", 4);
+    if (!line || header) {
+      if (have) {
+        if (!content.bad && !write_file_atomic(target, content.p ? content.p : "", content.n, strstr(target, "autoload") ? 0777 : 0644)) restored++;
+        else skipped++;
+      }
+      free(content.p); memset(&content, 0, sizeof content);
+      have = 0;
+      if (!line) break;
+      have = restore_target(line + 4, dir, target, sizeof target);
+      if (!have) skipped++;
+      continue;
+    }
+    if (have && line[0] == '|') { sb_add(&content, line + 1, strlen(line + 1)); sb_str(&content, "\n"); }
+  }
+  free(body);
+  watch_reload_config();
+  // Payloads named by autoload.txt and the profiles that the folder lacks.
+  char out[8192]; size_t o = 0; int first = 1;
+  o += (size_t)snprintf(out + o, sizeof out - o, "{\"ok\":true,\"restored\":%d,\"skipped\":%d,\"missingPayloads\":[", restored, skipped);
+  const char *lists[2] = {0, 0};
+  char alpath[600]; snprintf(alpath, sizeof alpath, "%s/autoload.txt", dir);
+  char jbpath[600]; snprintf(jbpath, sizeof jbpath, "%s/j13-boot.txt", PROFILES_DIR);
+  lists[0] = alpath; lists[1] = jbpath;
+  char seen[64][128]; int nseen = 0;
+  for (int k = 0; k < 2; k++) {
+    char *text = read_file(lists[k], 64 * 1024, 0);
+    if (!text) continue;
+    char *sv = 0;
+    for (char *l = strtok_r(text, "\n", &sv); l; l = strtok_r(0, "\n", &sv)) {
+      while (*l == ' ' || *l == '\t') l++;
+      l[strcspn(l, "\r")] = 0;
+      if (!l[0] || l[0] == '#' || l[0] == '@' || l[0] == '!' || !valid_name(l)) continue;
+      char fp[800]; struct stat st;
+      snprintf(fp, sizeof fp, "%s/%s", dir, l);
+      if (!stat(fp, &st)) continue;
+      int dup = 0; for (int i = 0; i < nseen; i++) if (!strcmp(seen[i], l)) dup = 1;
+      if (dup || nseen >= 64 || o + 300 > sizeof out) continue;
+      snprintf(seen[nseen++], 128, "%.127s", l);
+      char esc[300]; json_escape(esc, sizeof esc, l);
+      o += (size_t)snprintf(out + o, sizeof out - o, "%s\"%s\"", first ? "" : ",", esc);
+      first = 0;
+    }
+    free(text);
+  }
+  snprintf(out + o, sizeof out - o, "]}");
+  reply_json(fd, 200, out);
 }
 
 static void handle(int fd, int local) {
@@ -890,6 +1337,37 @@ static void handle(int fd, int local) {
     char id[40];
     if (!query_param(rq.query, "profile", id, sizeof id) || !valid_profile_id(id)) { reply_error(fd, 400, "missing or invalid ?profile="); return; }
     run_profile(fd, id);
+    return;
+  }
+
+  if (!strcmp(rq.path, "/api/backup") && !strcmp(rq.method, "GET")) {
+    size_t len = 0; char *text = backup_text(&len);
+    if (!text) { reply_error(fd, 500, "cannot build the backup"); return; }
+    reply(fd, 200, "text/plain; charset=utf-8", text, len);
+    free(text);
+    return;
+  }
+  if (!strcmp(rq.path, "/api/restore") && !strcmp(rq.method, "POST")) { handle_restore(fd, &rq); return; }
+
+  if (!strcmp(rq.path, "/api/safe-boot")) {
+    if (!strcmp(rq.method, "GET")) { safe_boot_status(fd); return; }
+    if (!strcmp(rq.method, "DELETE")) { safe_boot_disable(fd, dir); return; }
+    if (!strcmp(rq.method, "POST")) {
+      char id[40] = "autoload";
+      query_param(rq.query, "profile", id, sizeof id);
+      if (!valid_profile_id(id)) { reply_error(fd, 400, "invalid ?profile="); return; }
+      safe_boot_enable(fd, dir, id);
+      return;
+    }
+  }
+  // Leave safe mode: the next boot runs the list again.
+  if (!strcmp(rq.path, "/api/safe-boot/reset") && !strcmp(rq.method, "POST")) {
+    boot_read(&g_boot);
+    snprintf(g_boot.phase, sizeof g_boot.phase, "done");
+    g_boot.crashes = 0; g_boot.current[0] = 0; g_boot.suspect[0] = 0;
+    boot_write(&g_boot);
+    watch_event("safe boot: reset by the owner");
+    reply_json(fd, 200, "{\"ok\":true}");
     return;
   }
 
@@ -1023,10 +1501,13 @@ int main(void) {
   int null = open("/dev/null", O_RDWR);
   if (null >= 0) { dup2(null, STDIN_FILENO); dup2(null, STDOUT_FILENO); dup2(null, STDERR_FILENO); if (null > 2) close(null); }
 
+  // J13 boot (opt-in): only when the autoloader started the agent at boot.
+  if (!from_app) safe_boot_run();
+
   time_t last_watch = 0;
   for (;;) {
     time_t now = time(0);
-    if (now - last_watch >= WATCH_SECONDS) { last_watch = now; watch_tick(); }
+    if (now - last_watch >= WATCH_SECONDS) { last_watch = now; watch_tick(); safe_boot_tick(); }
     fd_set rs; FD_ZERO(&rs); FD_SET(srv, &rs);
     struct timeval tv = {WATCH_SECONDS, 0};
     if (select(srv + 1, &rs, 0, 0, &tv) <= 0) continue;

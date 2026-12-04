@@ -1,5 +1,6 @@
 // J13PS for iPhone — app state: the PS5 connection, the catalogue, the payload library.
 import Foundation
+import CryptoKit
 import Observation
 import Security
 
@@ -334,6 +335,17 @@ final class AppModel {
             if data.prefix(15).range(of: Data("<!DOCTYPE".utf8)) != nil || data.prefix(6).range(of: Data("<html".utf8)) != nil {
                 throw AgentError(message: "The link returned a web page, not a payload")
             }
+            // Integrity: the publisher's SHA-256 when known; a .elf payload must start with \u{7F}ELF (.bin is not checked:
+            // some loaders take raw payloads under that extension).
+            if let expected = file.sha256 {
+                let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                guard actual == expected else { throw AgentError(message: "The file does not match the publisher's SHA-256, so it was not sent") }
+            }
+            let lowerName = file.name.lowercased()
+            if lowerName.hasSuffix(".elf"),
+               Array(data.prefix(4)) != [0x7F, 0x45, 0x4C, 0x46] {
+                throw AgentError(message: "\(file.name) is not an ELF payload (damaged download?)")
+            }
             toast = "Sending to the PS5..."
             let name = file.name.replacingOccurrences(of: "[^A-Za-z0-9._ ()+-]", with: "_", options: .regularExpression)
             try await client.upload(name: name, data: data)
@@ -342,7 +354,8 @@ final class AppModel {
             try await client.setVersions(versions)
             if loadAfter { try await client.load(name: name) }
             await reloadLibrary()
-            toast = loadAfter ? "\(name) installed and loaded" : "\(name) installed"
+            let check = file.sha256 == nil ? "" : " (SHA-256 verified)"
+            toast = loadAfter ? "\(name) installed and loaded\(check)" : "\(name) installed\(check)"
         } catch {
             toast = error.localizedDescription
         }

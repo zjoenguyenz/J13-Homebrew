@@ -39,6 +39,16 @@ struct ReleaseFile: Codable, Sendable, Hashable {
     var name: String
     var size: Int64?
     var url: String
+    /// Publisher SHA-256 (64 lowercase hex) from GitHub's release-asset
+    /// digest or a feed checksum; nil when the publisher gave none.
+    var sha256: String? = nil
+
+    static func sha256(from value: String?) -> String? {
+        guard var hex = value?.trimmingCharacters(in: .whitespaces).lowercased() else { return nil }
+        if hex.hasPrefix("sha256:") { hex.removeFirst(7) }
+        let isHex = hex.count == 64 && hex.allSatisfy { $0.isHexDigit }
+        return isHex ? hex : nil
+    }
 }
 
 struct CatalogueItem: Codable, Sendable, Identifiable, Hashable {
@@ -238,7 +248,9 @@ actor CatalogueFetcher {
             var item = CatalogueItem(id: id, name: name, category: Self.category(pick(raw, ["category", "type", "group"]) ?? "\(name) \(description)"),
                                  summary: description, repo: repo, version: pick(raw, ["version", "tag", "tag_name", "release"]) ?? "latest",
                                  publishedAt: pick(raw, ["updated", "last_updated", "lastUpdated", "date"]) ?? "", notes: description,
-                                 file: ReleaseFile(name: fileName, size: nil, url: url), otherFiles: [], origin: feed.name, error: nil)
+                                 file: ReleaseFile(name: fileName, size: nil, url: url,
+                                                   sha256: ReleaseFile.sha256(from: pick(raw, ["checksum", "sha256", "digest"]))),
+                                 otherFiles: [], origin: feed.name, error: nil)
             item.fwMin = firmware.0
             item.fwMax = firmware.1
             return item
@@ -264,7 +276,8 @@ actor CatalogueFetcher {
             item.notes = String((release["body"] as? String ?? "").prefix(2000))
             let files = ((release["assets"] as? [[String: Any]]) ?? []).compactMap { asset -> ReleaseFile? in
                 guard let name = asset["name"] as? String, let url = asset["browser_download_url"] as? String else { return nil }
-                return ReleaseFile(name: name, size: (asset["size"] as? NSNumber)?.int64Value, url: url)
+                return ReleaseFile(name: name, size: (asset["size"] as? NSNumber)?.int64Value, url: url,
+                                   sha256: ReleaseFile.sha256(from: asset["digest"] as? String))
             }
             let ranked = FileRules.ranked(files, pattern: source.asset)
             item.file = ranked.first

@@ -1,9 +1,9 @@
 // Node tests for the store logic, with fake console modules.
 // Run: node test/run-tests.mjs
 import assert from 'node:assert/strict';
-import {rankAssets, pickAsset, pickRelease, kindOf, safeFileName, ago} from '../state/assets.js';
+import {rankAssets, pickAsset, pickRelease, kindOf, safeFileName, ago, normalizeSha256} from '../state/assets.js';
 import {mergeSources, BUILTIN_SOURCES, parseSourcesText, iconOf} from '../state/sources.js';
-import {trimRelease} from '../state/github.js';
+import {trimRelease, createGitHub, RELEASE_SCHEMA} from '../state/github.js';
 import {createStore} from '../state/store.js';
 import {parseFeed, repoOf, normalizeCategory, fwNumber, parseFirmwareRange, compatibility} from '../state/feeds.js';
 import {parseAutoload, serializeAutoload, autoloadOrder, addToAutoload, removeFromAutoload, moveInAutoload} from '../state/autoload.js';
@@ -226,6 +226,52 @@ await test('payload job: download, move into payload dir, record install, keep .
   await until(() => store2.jobs()[0].state === 'done');
   assert.ok(fs2.files.has('/data/ps5_autoloader/ftpsrv-ps5.elf.old'));
   assert.equal(store2.entry('ftpsrv').status, 'installed');
+});
+
+const SHA = 'ab'.repeat(32);
+await test('normalizeSha256 accepts GitHub digests and bare hex only', () => {
+  assert.equal(normalizeSha256(`sha256:${SHA.toUpperCase()}`), SHA);
+  assert.equal(normalizeSha256(SHA), SHA);
+  assert.equal(normalizeSha256('sha1:abc'), '');
+  assert.equal(normalizeSha256(''), '');
+  assert.equal(trimRelease(release('v1', [['a.elf', 1]])).assets[0].sha256, '');
+});
+
+await test('payload job passes the release SHA-256 to the downloader and marks the job verified', async () => {
+  const seen = [];
+  const fs = fakeFs();
+  const rel = release('v1', [['ftpsrv-ps5.elf', 5]]);
+  rel.assets[0].digest = `sha256:${SHA}`;
+  const {store} = makeStore({fs, routes: githubRoutes({'ps5-payload-dev/ftpsrv': [rel]}),
+    downloads: {enqueue: o => { seen.push(o); fs.writeFile(o.destination, 'BYTES'); return task({}); }}});
+  await store.refresh({force: true});
+  store.enqueue('ftpsrv');
+  await until(() => store.jobs()[0].state === 'done');
+  assert.equal(seen[0].sha256, SHA);
+  assert.equal(store.jobs()[0].verified, true);
+});
+
+await test('a SHA-256 mismatch fails the job with a clear message and installs nothing', async () => {
+  const fs = fakeFs();
+  const rel = release('v1', [['ftpsrv-ps5.elf', 5]]);
+  rel.assets[0].digest = `sha256:${SHA}`;
+  const {store} = makeStore({fs, routes: githubRoutes({'ps5-payload-dev/ftpsrv': [rel]}),
+    downloads: {enqueue: () => task(null, [], new Error('sha256 mismatch'))}});
+  await store.refresh({force: true});
+  store.enqueue('ftpsrv');
+  await until(() => store.jobs()[0].state === 'failed' || store.jobs()[0].state === 'error');
+  assert.match(store.jobs()[0].message || store.jobs()[0].error || '', /SHA-256/);
+  assert.ok(!fs.files.has('/data/ps5_autoloader/ftpsrv-ps5.elf'));
+});
+
+await test('a release cache without the sha256 schema is refetched without If-None-Match', async () => {
+  const http = fakeHttp(() => ({status: 200, headers: {etag: '"n"'}, body: [release('v1', [['a.elf', 1]])]}));
+  const gh = createGitHub({http});
+  const old = await gh.releases('x/y', {etag: '"old"', releases: []});
+  assert.equal(http.calls[0].headers?.['If-None-Match'], undefined);
+  assert.equal(old.schema, RELEASE_SCHEMA);
+  await gh.releases('x/y', old);
+  assert.equal(http.calls[1].headers?.['If-None-Match'], '"n"');
 });
 
 await test('pkg job installs through Packages and cleans the download', async () => {

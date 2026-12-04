@@ -85,7 +85,8 @@ export function jobLine(job) {
   if (!job) return '';
   const amount = job.total ? `${formatBytes(job.written)} / ${formatBytes(job.total)}` : job.written ? formatBytes(job.written) : '';
   const speed = job.state === 'downloading' && job.speed ? ` · ${formatBytes(job.speed)}/s` : '';
-  return `${job.message}${amount && ['downloading', 'installing', 'extracting'].includes(job.state) ? ` · ${amount}` : ''}${speed}`;
+  const check = job.state === 'done' ? (job.verified ? ' · SHA-256 verified' : ' · no publisher checksum') : '';
+  return `${job.message}${amount && ['downloading', 'installing', 'extracting'].includes(job.state) ? ` · ${amount}` : ''}${speed}${check}`;
 }
 
 export function Icon({uri, large}) {

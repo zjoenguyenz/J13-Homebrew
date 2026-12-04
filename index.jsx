@@ -25,7 +25,8 @@ import {fwNumber} from './state/feeds.js';
 import {KIND_INFO, formatBytes, ago} from './state/assets.js';
 import {Button, PrimaryButton, Badge, Progress, Icon, Section, jobLine, plainText, hint, small, body} from './ui.jsx';
 
-const VERSION = '0.2.0';
+const VERSION = '0.4.0';
+const BACKUP_DIR = '/data/j13ps-hb/backups';
 const PAYLOAD_DIRS = [DEFAULT_PAYLOAD_DIR, '/data/payloads', '/mnt/usb0/ps5_autoloader'];
 const ACTIVE = ['queued', 'downloading', 'extracting', 'installing', 'moving'];
 
@@ -378,6 +379,71 @@ function DownloadsPage({store}) {
   );
 }
 
+// ---------------------------------------------------------------- Safe boot + backup
+function SafeBootSection({agent, onMessage}) {
+  const [status, setStatus] = useState(null);
+  const reload = () => agent.safeBoot().then(setStatus);
+  useEffect(() => { reload(); }, []);
+  const act = (promise, done) => promise.then(result => { onMessage(done(result)); reload(); }).catch(err => onMessage(err.message));
+  const line = !status ? 'Start the agent to see J13 boot.'
+    : status.safeMode ? `SAFE MODE: the boot list was skipped after ${status.crashes} unfinished boots${status.suspect ? ` — last payload loading: ${status.suspect}` : ''}. Remove or roll back that payload, then leave safe mode.`
+    : status.enabled ? `J13 boot is on · last boot: ${status.phase}${status.crashes ? ` · ${status.crashes} unfinished` : ''}`
+    : 'J13 boot is off: the autoloader loads autoload.txt directly.';
+  return (
+    <Section title="SAFE BOOT (J13 BOOT)">
+      <Text style={body}>{line}</Text>
+      <Text style={small}>{`With J13 boot on, autoload.txt starts only J13PS Agent and the agent loads your boot list itself, one payload at a time. If the console hangs or crashes while booting ${status?.limit || 2} times in a row, the next boot loads nothing and names the payload it was loading. Your autoload.txt is kept as autoload.txt.j13bak; turning it off puts the list back.`}</Text>
+      <View className="flex-row gap-3">
+        <Button label={status?.enabled ? 'J13 boot: on' : 'J13 boot: off'} onPress={() => act(agent.setSafeBoot(!status?.enabled),
+          () => (status?.enabled ? 'J13 boot off: autoload.txt has the boot list again' : 'J13 boot on: the agent loads the boot list at the next start'))} />
+        {status?.safeMode ? <Button label="Leave safe mode" onPress={() => act(agent.leaveSafeMode(), () => 'Safe mode cleared: the next boot loads the list again')} /> : null}
+      </View>
+    </Section>
+  );
+}
+
+function backupStamp(date = new Date()) {
+  const two = n => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${two(date.getMonth() + 1)}${two(date.getDate())}-${two(date.getHours())}${two(date.getMinutes())}`;
+}
+
+function listBackups() {
+  try {
+    return FileSystem.readDir(BACKUP_DIR).filter(item => item.isFile && /^j13ps-backup-.*\.txt$/.test(item.name))
+      .sort((a, b) => b.name.localeCompare(a.name)).map(item => `${BACKUP_DIR}/${item.name}`);
+  } catch { return []; }
+}
+
+function BackupSection({agent, onMessage}) {
+  const [, setTick] = useState(0);
+  const backups = listBackups();
+  const backUp = () => agent.backupText().then(text => {
+    FileSystem.mkdir(BACKUP_DIR, {recursive: true});
+    const name = `j13ps-backup-${backupStamp()}.txt`;
+    FileSystem.writeFile(`${BACKUP_DIR}/${name}`, text, {sync: true});
+    let usb = '';
+    try { if (FileSystem.exists('/mnt/usb0')) { FileSystem.mkdir('/mnt/usb0/J13PS-backups', {recursive: true}); FileSystem.writeFile(`/mnt/usb0/J13PS-backups/${name}`, text, {sync: true}); usb = ' and on the USB drive'; } } catch { /* USB optional */ }
+    setTick(t => t + 1);
+    onMessage(`Settings backed up to ${BACKUP_DIR}/${name}${usb}`);
+  }).catch(err => onMessage(err.message));
+  const restore = path => {
+    let text;
+    try { text = FileSystem.readFile(path); } catch (err) { onMessage(err.message); return; }
+    agent.restoreText(text).then(result => onMessage(`Restored ${result.restored} files from ${path.split('/').pop()}${result.missingPayloads?.length ? `. Missing payloads (install them from the Store): ${result.missingPayloads.join(', ')}` : ''}`))
+      .catch(err => onMessage(err.message));
+  };
+  return (
+    <Section title="BACKUP">
+      <Text style={body}>{backups.length ? `${backups.length} backups · newest ${backups[0].split('/').pop()}` : 'No backups yet'}</Text>
+      <Text style={small}>Backs up autoload.txt, boot profiles, pins, keep-running, versions and the J13 boot setting (not the pairing PIN, not payload files). A restore keeps the current settings first as backups/pre-restore-*.txt.</Text>
+      <View className="flex-row gap-3">
+        <Button label="Back up settings" onPress={backUp} />
+        {backups.length ? <Button label="Restore newest backup" onPress={() => restore(backups[0])} /> : null}
+      </View>
+    </Section>
+  );
+}
+
 // ---------------------------------------------------------------- Settings
 function SettingsPage({store, log, agent, onMessage}) {
   const settings = store.settings();
@@ -420,6 +486,8 @@ function SettingsPage({store, log, agent, onMessage}) {
             }} />
           </View>
         </Section>
+        <SafeBootSection agent={agent} onMessage={onMessage} />
+        <BackupSection agent={agent} onMessage={onMessage} />
         <Section title="J13 HUB WIDGETS (WELCOME HUB)">
           <Text style={body}>{`${widgetList().length} widgets: ${widgetList().map(w => w.title).join(', ')}`}</Text>
           <Text style={small}>{`Installs into ${WIDGETS_DIR}. They show on the Welcome Hub while Welcome Hub Bridge runs (Store > Welcome Hub Bridge), next to Welcome Hub Activator. Then Edit Widgets (R3) to place them.`}</Text>
@@ -465,6 +533,12 @@ function App() {
   const inTabs = focusedKey?.startsWith('tab:') ?? true;
 
   useEffect(() => { store.refreshIfStale().catch(error => setMessage(error.message)); }, []);
+  // Safe mode is worth knowing at once: the boot list did not run.
+  useEffect(() => {
+    agent.safeBoot().then(status => {
+      if (status?.safeMode) setMessage(`Safe mode: the boot list was skipped after ${status.crashes} unfinished boots${status.suspect ? ` (last payload loading: ${status.suspect})` : ''}. See Settings > Safe boot.`);
+    });
+  }, []);
 
   const switchTab = step => {
     const index = TABS.findIndex(([id]) => id === tab);

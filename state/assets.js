@@ -23,6 +23,16 @@ const EXTENSION_KIND = [
 // Files that are never the thing to put on a PS5.
 const NEVER = /(\.(sha\d*|md5|sig|asc|txt|md|json|exe|msi|dmg|pkg\.sig|appimage|deb|rpm|apk)$)|(^|[^a-z])(windows|win|win64|win32|x64|x86|mac|macos|osx|darwin|linux|posix|x86_64|aarch64|arm64|source|setup|installer|android|ios)([^a-z]|$)/i;
 
+/**
+ * A trusted SHA-256 as 64 lowercase hex digits, or '' when the value is not
+ * one. Accepts GitHub's release-asset digest ("sha256:<hex>", added by GitHub
+ * in June 2025; older assets have none) and bare hex from feeds.
+ */
+export function normalizeSha256(value) {
+  const hex = String(value || '').trim().toLowerCase().replace(/^sha-?256:/, '');
+  return /^[0-9a-f]{64}$/.test(hex) ? hex : '';
+}
+
 export function kindOf(name) {
   for (const [pattern, kind] of EXTENSION_KIND) if (pattern.test(name)) return kind;
   return 'other';

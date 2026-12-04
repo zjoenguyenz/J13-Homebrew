@@ -86,5 +86,31 @@ export function createAgentClient({http, Packages, FileSystem, log = () => {}}) 
     try { return String(FileSystem.readFile(PIN_PATH) || '').trim(); } catch { return ''; }
   }
 
-  return {info, ensure, restart, load, boot, stop, running, pin, lastInfo: () => lastInfo};
+  // ---- J13 safe boot (the agent loads the boot list and stops after repeated hangs)
+  /** {enabled, profile, phase, crashes, suspect, safeMode, agentInFolder, limit} or null. */
+  async function safeBoot() {
+    try { return await call('/api/safe-boot'); } catch { return null; }
+  }
+  async function setSafeBoot(on) {
+    await ensure();
+    return on ? call('/api/safe-boot?profile=autoload', {method: 'POST', body: ''}) : call('/api/safe-boot', {method: 'DELETE'});
+  }
+  async function leaveSafeMode() {
+    return call('/api/safe-boot/reset', {method: 'POST', body: ''});
+  }
+
+  // ---- backup / restore of the owner's configuration (text; no PIN, no tokens)
+  async function backupText() {
+    await ensure();
+    const response = await http.request(`${AGENT_URL}/api/backup`, {method: 'GET', maxBytes: 1024 * 1024, followRedirects: false});
+    if (!response.ok) throw new Error(`Agent: HTTP ${response.status}`);
+    return response.text();
+  }
+  /** {ok, restored, skipped, missingPayloads[]} */
+  async function restoreText(text) {
+    await ensure();
+    return call('/api/restore', {method: 'POST', body: text});
+  }
+
+  return {info, ensure, restart, load, boot, stop, running, pin, safeBoot, setSafeBoot, leaveSafeMode, backupText, restoreText, lastInfo: () => lastInfo};
 }

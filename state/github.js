@@ -1,3 +1,4 @@
+import {normalizeSha256} from './assets.js';
 // J13PS Homebrew — GitHub releases reader.
 //
 // Reads https://api.github.com/repos/<owner>/<repo>/releases through the
@@ -26,6 +27,9 @@ export class GitHubError extends Error {
 }
 
 /** Only the fields the app uses, so the cache file stays small. */
+/** Bumped when trimRelease gains a field the cache must refetch for. */
+export const RELEASE_SCHEMA = 2;
+
 export function trimRelease(release) {
   return {
     tag: String(release.tag_name || ''),
@@ -39,6 +43,7 @@ export function trimRelease(release) {
       size: typeof asset.size === 'number' ? asset.size : null,
       url: String(asset.browser_download_url || ''),
       downloads: asset.download_count || 0,
+      sha256: normalizeSha256(asset.digest),
     })),
   };
 }
@@ -59,6 +64,9 @@ export function createGitHub({http, log = () => {}}) {
    * ({etag, releases}); returns {etag, releases, notModified}.
    */
   async function releases(repo, cached = null) {
+    // A cache written before release assets carried sha256 would keep
+    // answering 304 with digest-less assets: drop its ETag once.
+    if (cached && cached.schema !== RELEASE_SCHEMA) cached = null;
     if (!validRepo(repo)) throw new GitHubError(`Not a GitHub repository: ${repo}`);
     let url = `${API}/repos/${repo}/releases?per_page=5`;
     let response = await get(url, cached?.etag);
@@ -68,7 +76,7 @@ export function createGitHub({http, log = () => {}}) {
       response = await get(url, cached?.etag);
     }
     if (response.status === 304 && cached) {
-      return {etag: cached.etag, releases: cached.releases, notModified: true};
+      return {etag: cached.etag, releases: cached.releases, notModified: true, schema: RELEASE_SCHEMA};
     }
     if (response.status === 404) throw new GitHubError(`${repo}: repository not found`, {status: 404});
     if (response.status === 403 || response.status === 429) {
@@ -84,7 +92,7 @@ export function createGitHub({http, log = () => {}}) {
     if (!response.ok) throw new GitHubError(`${repo}: HTTP ${response.status}`, {status: response.status});
     const body = await response.json();
     if (!Array.isArray(body)) throw new GitHubError(`${repo}: unexpected answer from GitHub`);
-    return {etag: response.headers?.etag || null, releases: body.map(trimRelease), notModified: false};
+    return {etag: response.headers?.etag || null, releases: body.map(trimRelease), notModified: false, schema: RELEASE_SCHEMA};
   }
 
   return {releases};

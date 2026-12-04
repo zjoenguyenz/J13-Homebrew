@@ -52,6 +52,25 @@ struct PayloadVersion: Codable, Hashable, Sendable {
     var at: Double?
 }
 
+/// J13 boot (safe boot) as the agent reports it.
+struct SafeBootStatus: Codable, Sendable, Equatable {
+    var enabled: Bool
+    var profile: String
+    var phase: String
+    var crashes: Int
+    var suspect: String
+    var safeMode: Bool
+    var agentInFolder: Bool
+    var limit: Int
+}
+
+struct RestoreResult: Codable, Sendable {
+    var ok: Bool
+    var restored: Int
+    var skipped: Int
+    var missingPayloads: [String]
+}
+
 struct AgentError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -174,5 +193,32 @@ struct AgentClient: Sendable {
 
     func setVersions(_ versions: [String: PayloadVersion]) async throws {
         _ = try await send("/api/versions", method: "PUT", body: try JSONEncoder().encode(versions), contentType: "application/json")
+    }
+
+    // MARK: J13 safe boot
+
+    func safeBoot() async throws -> SafeBootStatus {
+        try JSONDecoder().decode(SafeBootStatus.self, from: try await send("/api/safe-boot"))
+    }
+
+    /// On: the current autoload.txt becomes the J13 boot list. Off: autoload.txt gets the list back.
+    func setSafeBoot(_ on: Bool) async throws {
+        if on { _ = try await send("/api/safe-boot?profile=autoload", method: "POST", body: Data()) }
+        else { _ = try await send("/api/safe-boot", method: "DELETE") }
+    }
+
+    func leaveSafeMode() async throws {
+        _ = try await send("/api/safe-boot/reset", method: "POST", body: Data())
+    }
+
+    // MARK: Backup / restore (configuration only: no PIN, no tokens, no payload files)
+
+    func backup() async throws -> String {
+        String(decoding: try await send("/api/backup"), as: UTF8.self)
+    }
+
+    func restore(_ text: String) async throws -> RestoreResult {
+        let data = try await send("/api/restore", method: "POST", body: Data(text.utf8), contentType: "text/plain", timeout: 30)
+        return try JSONDecoder().decode(RestoreResult.self, from: data)
     }
 }

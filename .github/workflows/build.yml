@@ -16,7 +16,7 @@ jobs:
         run: node test/run-tests.mjs
       - name: Agent builds warning-free and passes its HTTP test
         run: |
-          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -DAGENT_ROOT='"/tmp/agentroot"' -DLOADER_PORT=19021 -DWATCH_SECONDS=1 -o /tmp/j13ps-agent native/agent/j13ps-agent.c
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -DAGENT_ROOT='"/tmp/agentroot"' -DLOADER_PORT=19021 -DWATCH_SECONDS=1 -DSETTLE_SECONDS=2 -DBOOT_WINDOW_SECONDS=1000000000 -DSANDBOX_ROOT='"/tmp/agentroot/sandbox"' -o /tmp/j13ps-agent native/agent/j13ps-agent.c
           bash native/agent/test-agent.sh
       - name: iOS catalogue list and widget bundle match their sources
         run: |

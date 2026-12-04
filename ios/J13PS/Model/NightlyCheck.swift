@@ -54,6 +54,18 @@ extension AppModel {
     func backgroundCheck() async {
         NightlyCheck.schedule()
         if !host.isEmpty, (try? await client.info(timeout: 3)) != nil { await reloadLibrary() }
+        // Safe mode on the PS5 is worth a notification of its own (once per suspect).
+        if !host.isEmpty, let boot = try? await client.safeBoot(), boot.safeMode {
+            let key = "safe:\(boot.crashes):\(boot.suspect)"
+            if key != UserDefaults.standard.string(forKey: "lastSafeModeNotice") {
+                UserDefaults.standard.set(key, forKey: "lastSafeModeNotice")
+                let content = UNMutableNotificationContent()
+                content.title = "PS5 started in safe mode"
+                content.body = boot.suspect.isEmpty ? "The boot list was skipped after \(boot.crashes) unfinished boots." : "The boot list was skipped. Last payload loading: \(boot.suspect)."
+                content.sound = .default
+                try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "j13ps-safe-mode", content: content, trigger: nil))
+            }
+        }
         await refreshCatalogue()
         let found = updates
         let key = found.map { "\($0.id)@\($0.version)" }.sorted().joined(separator: ",")
