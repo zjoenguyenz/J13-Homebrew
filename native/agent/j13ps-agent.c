@@ -39,6 +39,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <ctype.h>
+#include <stddef.h>
 #if defined(__FreeBSD__) || defined(__PROSPERO__) || defined(__ORBIS__)
 #include <sys/sysctl.h>
 #include <sys/user.h>
@@ -510,7 +511,7 @@ typedef struct { int pid; char name[64]; long long rss_kb; } proc_t;
 static void lower(char *s) { for (; *s; s++) *s = (char)tolower((unsigned char)*s); }
 
 static int protected_name(const char *lname) {
-  static const char *keep[] = {"elfldr", "j13ps-agent", "kernel", "init", "idle", "mini-syscore", "shellui", "shellcore", "syscore", 0};
+  static const char *keep[] = {"elfldr", "j13ps-agent", "pldmgr", "kstuff", "kernel", "init", "idle", "mini-syscore", "shellui", "shellcore", "syscore", 0};
   if (!strncmp(lname, "sce", 3)) return 1;
   for (int i = 0; keep[i]; i++) if (strstr(lname, keep[i])) return 1;
   return 0;
@@ -527,12 +528,17 @@ static int list_procs(proc_t *out, int cap) {
   struct kinfo_proc *kp = malloc(len);
   if (!kp) return 0;
   if (sysctl(mib, 3, kp, &len, 0, 0)) { free(kp); return 0; }
-  int count = (int)(len / sizeof *kp);
-  for (int i = 0; i < count && n < cap; i++) {
-    if (kp[i].ki_pid <= 1) continue;
-    out[n].pid = kp[i].ki_pid;
-    snprintf(out[n].name, sizeof out[n].name, "%s", kp[i].ki_comm);
-    out[n].rss_kb = (long long)kp[i].ki_rssize * (getpagesize() / 1024);
+  // Step by the kernel's own record size: on the PS5 it differs from the SDK
+  // header's sizeof(struct kinfo_proc) (found on 13.60: every record after the
+  // first was misread).
+  size_t stride = kp->ki_structsize >= (int)offsetof(struct kinfo_proc, ki_comm) && (size_t)kp->ki_structsize <= len
+                    ? (size_t)kp->ki_structsize : sizeof *kp;
+  for (size_t off = 0; off + stride <= len && n < cap; off += stride) {
+    const struct kinfo_proc *p = (const struct kinfo_proc *)((const char *)kp + off);
+    if (p->ki_pid <= 1) continue;
+    out[n].pid = p->ki_pid;
+    snprintf(out[n].name, sizeof out[n].name, "%.19s", p->ki_comm);
+    out[n].rss_kb = (long long)p->ki_rssize * (getpagesize() / 1024);
     n++;
   }
   free(kp);
@@ -561,29 +567,40 @@ static int list_procs(proc_t *out, int cap) {
   return n;
 }
 
-// The payload a process name belongs to (its name in `name`), or 0. Matched
-// against the payload's file name and, for Payload Manager, its folder name.
+// The payload a process belongs to (its name in `name`), or 0. On the PS5 a
+// payload names its own process, usually "<short name>.elf" ("kstuff.elf" for
+// kstuff-ng-1.0.2.elf, "ftpsrv.elf" for ftpsrv-ps5.elf), cut at 19 characters.
+// Compared with the payload's file name and, for Payload Manager, its folder
+// name (without "@hash"), each without extension: exact matches first, then
+// the process name as a prefix that ends at a separator ("kstuff" -> kstuff-ng)
+// or a cut 19-character name. Processes named just "payload" never match.
+static int name_fits(const char *proc, const char *cand, int exact) {
+  if (!cand[0]) return 0;
+  if (exact) return !strcmp(proc, cand);
+  size_t pl = strlen(proc);
+  if (strncmp(cand, proc, pl)) return 0;
+  if (pl >= 18) return 1;                                   // cut by the kernel
+  return pl >= 4 && cand[pl] && strchr("-_.@ ", cand[pl]);
+}
+
 static int payload_for(const char *procname, const pentry_t *ents, int n, char *name, size_t cap) {
   char lname[64];
   snprintf(lname, sizeof lname, "%s", procname);
   lower(lname);
-  if (!lname[0] || protected_name(lname)) return 0;
-  size_t pl = strlen(lname);
-  for (int i = 0; i < n; i++) {
-    char cands[2][160];
-    snprintf(cands[0], sizeof cands[0], "%s", ents[i].file);
-    const char *slash = strchr(ents[i].name, '/');
-    snprintf(cands[1], sizeof cands[1], "%s", slash ? slash + 1 : "");
-    char *at = strchr(cands[1], '@'); if (at) *at = 0;
-    lower(cands[0]); lower(cands[1]);
-    if (protected_name(cands[0]) || protected_name(cands[1])) continue;
-    for (int c = 0; c < 2; c++) {
-      if (!cands[c][0]) continue;
-      char stem[160]; snprintf(stem, sizeof stem, "%.159s", cands[c]);
-      char *dot = c == 0 ? strrchr(stem, '.') : 0; if (dot) *dot = 0;
-      // Exact, or the process name is the first 19 characters of the file name / stem.
-      if (!strcmp(lname, cands[c]) || !strcmp(lname, stem) ||
-          (pl >= 15 && (!strncmp(cands[c], lname, pl) || !strncmp(stem, lname, pl)))) {
+  size_t ll = strlen(lname);
+  if (ll > 4 && !strcmp(lname + ll - 4, ".elf")) lname[ll - 4] = 0;
+  if (!lname[0] || !strcmp(lname, "payload") || protected_name(lname)) return 0;
+  for (int exact = 1; exact >= 0; exact--) {
+    for (int i = 0; i < n; i++) {
+      char cands[2][160];
+      snprintf(cands[0], sizeof cands[0], "%s", ents[i].file);
+      char *dot = strrchr(cands[0], '.'); if (dot) *dot = 0;
+      const char *slash = strchr(ents[i].name, '/');
+      snprintf(cands[1], sizeof cands[1], "%s", slash ? slash + 1 : "");
+      char *at = strchr(cands[1], '@'); if (at) *at = 0;
+      lower(cands[0]); lower(cands[1]);
+      if (protected_name(cands[0]) || protected_name(cands[1])) continue;
+      if (name_fits(lname, cands[0], exact) || name_fits(lname, cands[1], exact)) {
         snprintf(name, cap, "%s", ents[i].name);
         return 1;
       }

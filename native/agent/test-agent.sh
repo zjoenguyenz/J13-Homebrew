@@ -245,6 +245,15 @@ contains "pldmgr: running payload named by folder" "$RUN" "\"pid\":$DP,\"name\":
 case "$RUN" in *"\"pid\":$EP"*) echo "FAIL pldmgr: elfldr listed"; fail=1;; *) echo "ok   pldmgr: elfldr is not listed";; esac
 contains "pldmgr: stop" "$(curl -s -X POST "$L/api/stop?pid=$DP")" '"ok":true'
 kill $EP 2>/dev/null
+# PS5 process names seen on 13.60: "<short name>.elf" ("ftpsrv.elf" for ftpsrv-ps5.elf), "payload.elf" for unnamed ones
+mkdir -p "$PL/repo/ftpsrv-drakmor@abc"; printf '\177ELFftp' > "$PL/repo/ftpsrv-drakmor@abc/ftpsrv-ps5.elf"
+cp /tmp/sleepy.elf /tmp/ftpsrv.elf; cp /tmp/sleepy.elf /tmp/payload.elf; cp /tmp/sleepy.elf /tmp/kstuff.elf
+/tmp/ftpsrv.elf 60 & FP=$!; /tmp/payload.elf 60 & GP=$!; /tmp/kstuff.elf 60 & KP=$!; sleep 0.3
+RUN=$(curl -s $L/api/running)
+contains "pldmgr: short process name matches by prefix" "$RUN" "\"pid\":$FP,\"name\":\"ftpsrv.elf\",\"file\":\"repo/ftpsrv-drakmor@abc\""
+case "$RUN" in *"\"pid\":$GP"*) echo "FAIL payload.elf listed"; fail=1;; *) echo "ok   pldmgr: a process named payload.elf is not claimed";; esac
+case "$RUN" in *"\"pid\":$KP"*) echo "FAIL kstuff listed"; fail=1;; *) echo "ok   pldmgr: kstuff is never listed (cannot be stopped)";; esac
+kill $FP $GP $KP 2>/dev/null; rm -rf "$PL/repo/ftpsrv-drakmor@abc"
 printf '\177ELFh1' > /tmp/h1.elf; printf '\177ELFh2' > /tmp/h2.elf
 contains "pldmgr: upload makes a local folder" "$(curl -s -X PUT --data-binary @/tmp/h1.elf "$L/api/payloads?name=hello.elf")" '"name":"local/hello"'
 contains "pldmgr: upload writes meta.json" "$(cat $PL/local/hello/meta.json)" '"filename": "hello.elf"'
