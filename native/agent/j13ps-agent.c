@@ -95,6 +95,7 @@ static int g_bad_pins = 0;
 static void user_stopped(const char *file, int pid);
 static void watch_event(const char *line);
 static int json_string_after(const char *text, const char *key, char *out, size_t cap);
+static void title_name(const char *param, char *out, size_t cap);
 static int g_loader_wait = 0;   // seconds load_payload keeps retrying the ELF loader (safe boot)
 
 // ---------------------------------------------------------------- small helpers
@@ -1313,7 +1314,7 @@ static void game_art(int fd, const char *title) {
   if (!src[0]) { reply_error(fd, 404, "no icon0.png for this title"); return; }
   if (st.st_size <= 0 || st.st_size > ART_MAX) { reply_error(fd, 413, "the title's icon is over 1 MB"); return; }
   char *param = read_file(meta, 256 * 1024, 0);
-  if (param) { json_string_after(param, "titleName", name, sizeof name); free(param); }
+  if (param) { title_name(param, name, sizeof name); free(param); }
   snprintf(dst, sizeof dst, "%s/art-%s.png", ART_DIR, title);
   struct stat ds;
   if (stat(dst, &ds) || ds.st_size != st.st_size) {
@@ -1325,6 +1326,35 @@ static void game_art(int fd, const char *title) {
   json_escape(en, sizeof en, name);
   snprintf(body, sizeof body, "{\"titleId\":\"%s\",\"name\":\"%s\",\"url\":\"http://127.0.0.1:8098/j13.nowplaying/art-%s.png\"}", title, en, title);
   reply_json(fd, 200, body);
+}
+
+// A title's name from param.json: English (en-US, then en-GB) when it has one, else the
+// default language's, else the first titleName in the file.
+static const char *json_key(const char *text, const char *quoted) {   // "key" followed by ':'
+  for (const char *at = strstr(text, quoted); at; at = strstr(at + 1, quoted)) {
+    const char *k = at + strlen(quoted);
+    while (*k == ' ' || *k == '\t' || *k == '\r' || *k == '\n') k++;
+    if (*k == ':') return at;
+  }
+  return 0;
+}
+
+static void title_name(const char *param, char *out, size_t cap) {
+  static const char *langs[] = {"\"en-US\"", "\"en-GB\"", 0};
+  out[0] = 0;
+  for (int i = 0; langs[i] && !out[0]; i++) {
+    const char *at = json_key(param, langs[i]);
+    if (at) json_string_after(at, "titleName", out, cap);
+  }
+  if (!out[0]) {
+    char def[16] = "", pat[24];
+    if (json_string_after(param, "defaultLanguage", def, sizeof def) && def[0]) {
+      snprintf(pat, sizeof pat, "\"%s\"", def);
+      const char *at = json_key(param, pat);
+      if (at) json_string_after(at, "titleName", out, cap);
+    }
+  }
+  if (!out[0]) json_string_after(param, "titleName", out, cap);
 }
 
 // A number field ("key": 123) of a JSON text, or -1.
@@ -1364,7 +1394,7 @@ static void list_games(int fd, int limit, int all) {
       snprintf(p, sizeof p, "%s/%s/param.json", APPMETA_ROOT, e->d_name);
       char *param = read_file(p, 256 * 1024, 0);
       int keep = all || (param && is_game(param));
-      if (param) { json_string_after(param, "titleName", games[n].name, sizeof games[n].name); free(param); }
+      if (param) { title_name(param, games[n].name, sizeof games[n].name); free(param); }
       if (keep) n++;
     }
     closedir(d);
