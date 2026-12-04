@@ -25,7 +25,7 @@ import {fwNumber} from './state/feeds.js';
 import {KIND_INFO, formatBytes, ago} from './state/assets.js';
 import {Button, PrimaryButton, Badge, Progress, Icon, Section, jobLine, plainText, hint, small, body} from './ui.jsx';
 
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 const BACKUP_DIR = '/data/j13ps-hb/backups';
 const PAYLOAD_DIRS = [DEFAULT_PAYLOAD_DIR, '/data/payloads', '/mnt/usb0/ps5_autoloader'];
 const ACTIVE = ['queued', 'downloading', 'extracting', 'installing', 'moving'];
@@ -134,7 +134,7 @@ function DetailPage({store, id, onClose, onMessage}) {
     try { store.enqueue(id, name, {loadAfter}); onMessage(`${source.name} added to Downloads`); }
     catch (err) { onMessage(err.message); }
   };
-  const actionLabel = status === 'update' ? `Update to ${release.tag}` : status === 'installed' ? 'Reinstall' : asset ? KIND_INFO[kind]?.action || 'Get' : 'Get';
+  const actionLabel = status === 'managed' ? `Update in Payload Manager (you have ${installed?.tag || 'an older version'})` : status === 'update' ? `Update to ${release.tag}` : status === 'installed' ? 'Reinstall' : asset ? KIND_INFO[kind]?.action || 'Get' : 'Get';
   const files = showFiles ? store.filesOf(id) : [];
 
   return (

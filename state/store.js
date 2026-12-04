@@ -170,7 +170,19 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
   }
 
   // ---------- catalogue ----------
-  function entryOf(source) {
+  // What is in the payload folder, by file name (Payload Manager's own installs included).
+  function libraryIndex() {
+    const index = new Map();
+    try { for (const item of library?.list?.() || []) if (!index.has(item.file || item.name)) index.set(item.file || item.name, item); } catch { /* no library */ }
+    return index;
+  }
+
+  const sameVersion = (a, b) => {
+    const norm = v => String(v || '').trim().toLowerCase().replace(/^v/, '');
+    return !!norm(a) && norm(a) === norm(b);
+  };
+
+  function entryOf(source, index = null) {
     const cached = source.feedItem ? null : state.cache[source.id];
     const release = source.feedItem ? feedRelease(source.feedItem) : cached ? pickRelease(cached.releases, source) : null;
     const asset = release ? (source.feedItem ? {...release.assets[0], kind: kindOf(release.assets[0].name)} : pickAsset(release.assets, source)) : null;
@@ -179,12 +191,22 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
       const known = library.versions()[asset.name];
       if (known) installed = {tag: known.version, asset: asset.name, kind: 'payload', target: 'payload folder', at: known.at};
     }
+    // Installed by Payload Manager (or another tool): matched by file name, version from its meta.json.
+    let managed = false;
+    if (!installed && asset && library) {
+      const found = (index || libraryIndex()).get(asset.name);
+      if (found) {
+        installed = {tag: found.version || '', asset: asset.name, kind: 'payload', target: found.name, at: found.modified || 0};
+        managed = found.kind === 'repo';
+      }
+    }
     let status = 'unknown';
     if (cached?.error && !release) status = 'error';
     else if (!release) status = cached ? 'no-release' : 'unknown';
     else if (!asset) status = 'no-file';
     else if (!installed) status = 'new';
-    else status = installed.tag === release.tag ? 'installed' : 'update';
+    else if (installed.tag === release.tag || sameVersion(installed.tag, release.tag)) status = 'installed';
+    else status = managed ? 'managed' : 'update';
     const job = [...jobs].reverse().find(item => item.sourceId === source.id) || null;
     const range = source.feedItem?.firmware || parseFirmwareRange(source);
     const compat = compatibility(range, consoleFirmware());
@@ -194,7 +216,8 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
   /** Every entry; with `forConsole`, entries stated not to support this console's firmware are left out
    *  unless the owner turned "Show all firmwares" on. Untested ones stay. */
   function entries({forConsole = false} = {}) {
-    const all = sources.map(entryOf);
+    const index = libraryIndex();
+    const all = sources.map(source => entryOf(source, index));
     return forConsole && !state.settings.showIncompatible ? all.filter(item => item.compat !== 'no') : all;
   }
 
@@ -286,6 +309,7 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
     if (jobs.some(job => job.sourceId === id && ACTIVE_STATES.includes(job.state))) throw new Error(`${current.source.name} is already in the queue.`);
     const asset = assetName ? filesOf(id).find(item => item.name === assetName) : current.asset;
     if (!asset) throw new Error('This release has no file the console can use.');
+    if (current.status === 'managed' && !assetName) throw new Error(`${current.source.name} was installed by Payload Manager: update it there, so there is only one copy.`);
     const job = {
       id: `${id}-${++jobCounter}`,
       sourceId: id,

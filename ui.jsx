@@ -54,6 +54,7 @@ export function PrimaryButton({label, onPress, focusKey, autoFocus}) {
 const BADGES = {
   installed: ['Installed', 'ok'],
   update: ['Update', 'warn'],
+  managed: ['Payload Mgr', 'muted'],
   new: ['Get', 'accent'],
   error: ['Error', 'bad'],
   'no-file': ['No PS5 file', 'muted'],

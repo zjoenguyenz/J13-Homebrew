@@ -491,6 +491,23 @@ await test('Payload Manager: a store download gets its own local folder with met
   assert.ok(lib.list().find(item => item.name === 'local/ftpsrv-ps5').hasOld);
 });
 
+await test('Payload Manager: the store counts its own installs (same version = Installed, older = Payload Mgr)', async () => {
+  const fs = pldmgrFs();
+  const lib = createLibrary({FileSystem: fs, payloadDir: () => PLDMGR_DIR});
+  const http = fakeHttp(githubRoutes(releasesFor));
+  const store = createStore({FileSystem: fs, http, library: lib, Downloads: {}, Packages: {}, Archives: {}, sleep: async () => {}});
+  await store.refresh({force: true});
+  const tag = store.entry('ftpsrv').release.tag;
+  const folder = '/data/pldmgr/payloads/repo/ftpsrv-drakmor@d8';
+  fs.mkdir(folder); fs.writeFile(`${folder}/ftpsrv-ps5.elf`, 'F');
+  fs.writeFile(`${folder}/meta.json`, JSON.stringify({kind: 'repo', filename: 'ftpsrv-ps5.elf', version: tag.replace(/^v/, '')}));
+  assert.equal(store.entry('ftpsrv').status, 'installed');
+  fs.writeFile(`${folder}/meta.json`, JSON.stringify({kind: 'repo', filename: 'ftpsrv-ps5.elf', version: '0.0.1'}));
+  assert.equal(store.entry('ftpsrv').status, 'managed');
+  assert.throws(() => store.enqueue('ftpsrv'), /Payload Manager/);
+  assert.equal(store.updateAll(), 0);
+});
+
 // ---------------- firmware ----------------
 await test('firmware numbers and ranges', () => {
   assert.equal(fwNumber('13.60'), 1360); assert.equal(fwNumber('13.6'), 1360); assert.equal(fwNumber('13600007'), 1360);
