@@ -33,7 +33,8 @@ struct LibraryRow: Identifiable, Hashable {
     var id: String { file.name }
 }
 
-enum ItemStatus { case get, installed, update, unavailable }
+/// `managed`: a newer version exists of a payload Payload Manager installed from its repository (updated there, not by J13).
+enum ItemStatus { case get, installed, update, managed, unavailable }
 
 @MainActor
 @Observable
@@ -273,7 +274,8 @@ final class AppModel {
            let saved = try? JSONDecoder().decode([String: PayloadVersion].self, from: data) { known = saved }
         // J13's own record first, else the version Payload Manager wrote in the folder's meta.json.
         let have = known[name]?.version ?? files.first { $0.name == name }?.version ?? ""
-        return Self.sameVersion(have, item.version) ? .installed : .update
+        if Self.sameVersion(have, item.version) { return .installed }
+        return name.hasPrefix("repo/") ? .managed : .update
     }
 
     /// "v0.28" == "0.28", case-insensitive.
@@ -284,6 +286,11 @@ final class AppModel {
             return t
         }
         return !a.isEmpty && norm(a) == norm(b)
+    }
+
+    func installedVersion(of item: CatalogueItem) -> String? {
+        guard let file = item.file, let found = files.first(where: { $0.fileName == file.name }) else { return nil }
+        return versions[found.name]?.version ?? found.version
     }
 
     /// A payload Payload Manager installed from its repository: J13 does not put a second copy next to it.
@@ -300,6 +307,12 @@ final class AppModel {
         let list = updates
         for item in list { await install(item, loadAfter: false) }
         toast = list.isEmpty ? "Everything is up to date" : "\(list.count) payload(s) updated"
+    }
+
+    /// The Store's refresh: the catalogues and what is on the PS5 now (so statuses follow the console).
+    func refreshAll() async {
+        if isPaired { await reloadLibrary() }
+        await refreshCatalogue()
     }
 
     func refreshCatalogue() async {

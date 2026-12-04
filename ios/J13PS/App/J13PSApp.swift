@@ -26,6 +26,7 @@ enum Theme {
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         TabView {
@@ -37,6 +38,10 @@ struct RootView: View {
                 .tabItem { Label("PS5", systemImage: "gamecontroller") }
         }
         .overlay(alignment: .bottom) { ToastView() }
+        // Back in the app: what is on the PS5 may have changed (Payload Manager, the PS5 app).
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && model.isPaired { Task { await model.reloadLibrary() } }
+        }
         .task {
             NightlyCheck.schedule()
             if NightlyCheck.enabled { _ = await NightlyCheck.requestPermission() }
@@ -57,7 +62,8 @@ struct ToastView: View {
                 .font(.callout)
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .background(.thinMaterial, in: Capsule())
-                .padding(.bottom, 64)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 110)   // above the floating tab bar
                 .onTapGesture { model.toast = "" }
                 .task(id: model.toast) {
                     try? await Task.sleep(for: .seconds(4))

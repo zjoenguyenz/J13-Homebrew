@@ -11,6 +11,7 @@ struct StatusBadge: View {
         case .get: return ("Get", Theme.accent)
         case .installed: return ("Installed", Theme.ok)
         case .update: return ("Update", Theme.warn)
+        case .managed: return ("Payload Mgr", Color.secondary)
         case .unavailable: return ("PS5 app", Color.secondary)
         }
     }
@@ -104,7 +105,7 @@ struct StoreView: View {
             .navigationTitle("J13PS")
             .navigationDestination(for: CatalogueItem.self) { ItemDetailView(item: $0) }
             .searchable(text: $search, prompt: "Search payloads and apps")
-            .refreshable { await model.refreshCatalogue() }
+            .refreshable { await model.refreshAll() }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if !model.updates.isEmpty && model.isPaired {
@@ -113,7 +114,7 @@ struct StoreView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     if model.refreshing { ProgressView() }
-                    else { Button { Task { await model.refreshCatalogue() } } label: { Image(systemName: "arrow.clockwise") } }
+                    else { Button { Task { await model.refreshAll() } } label: { Image(systemName: "arrow.clockwise") } }
                 }
             }
         }
@@ -160,7 +161,7 @@ struct ItemDetailView: View {
                     LabeledContent(file.name, value: file.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? FileRules.kind(file.name))
                     if model.managedByPayloadManager(item) {
                         Text(status == .installed ? "Installed by Payload Manager (same version)." :
-                             "Installed by Payload Manager. Update it in Payload Manager on the PS5, so there is only one copy.")
+                             "Installed by Payload Manager (\(model.installedVersion(of: item) ?? "older version")). Update it in Payload Manager on the PS5, so there is only one copy.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else if item.phoneInstallable {
                         Button(status == .update ? "Update on PS5" : status == .installed ? "Reinstall on PS5" : "Install on PS5") {
