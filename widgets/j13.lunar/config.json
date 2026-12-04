@@ -4,6 +4,12 @@
   "description": "Clock, Vietnamese lunar date, weather and a 4-day forecast for your place (Open-Meteo), and the next holiday.",
   "iconId": "date_time",
   "size": 2,
+  "place": {
+    "name": "Broken Arrow, OK",
+    "lat": 36.0526,
+    "lon": -95.7908,
+    "unit": "F"
+  },
   "settings": [
     {
       "id": "accents",
