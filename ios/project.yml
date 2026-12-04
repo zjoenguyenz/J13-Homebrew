@@ -9,8 +9,8 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.4.0"
+    CURRENT_PROJECT_VERSION: "4"
 targets:
   J13PS:
     type: application
@@ -18,6 +18,9 @@ targets:
     scheme: {}
     sources:
       - path: J13PS
+    dependencies:
+      - target: J13PSWidget
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zjoenguyenz.j13ps
@@ -41,6 +44,31 @@ targets:
         BGTaskSchedulerPermittedIdentifiers: [com.zjoenguyenz.j13ps.refresh]
         NSLocalNetworkUsageDescription: J13PS connects to J13PS Agent on your PS5 over your home network to manage payloads.
         # The only plain-HTTP target is J13PS Agent on the PS5 (a LAN IP address).
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
+  J13PSWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: J13PSWidget
+      - path: J13PS/Model/AgentClient.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zjoenguyenz.j13ps.widget
+        PRODUCT_NAME: J13PSWidget
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: YES
+    info:
+      path: J13PSWidget/Info.plist
+      properties:
+        CFBundleDisplayName: J13PS
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+        NSLocalNetworkUsageDescription: The J13PS widget reads J13PS Agent on your PS5 over your home network.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
           NSAllowsArbitraryLoads: true
