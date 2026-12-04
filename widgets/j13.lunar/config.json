@@ -1,0 +1,12 @@
+{
+  "id": "j13.lunar",
+  "title": "J13 Lich Viet",
+  "description": "Time, Vietnamese lunar date, the year's can chi, and the next holiday (Tet, Trung Thu...).",
+  "iconId": "date_time",
+  "size": 1,
+  "settings": [
+    { "id": "accents", "title": "Vietnamese accents", "type": "toggle", "default": true },
+    { "id": "clock", "title": "Clock", "type": "choice",
+      "options": [ { "value": "24", "label": "24 h" }, { "value": "12", "label": "12 h" } ], "default": "24" }
+  ]
+}

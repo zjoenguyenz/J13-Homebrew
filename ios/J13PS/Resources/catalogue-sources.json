@@ -258,7 +258,19 @@
    "name": "Welcome Hub Activator",
    "repo": "ghost1372/WelcomeHubActivator",
    "category": "Tools",
-   "description": "Enables the PS5 Welcome Hub."
+   "description": "Enables the PS5 Welcome Hub (fake sign-in needed first).",
+   "fwMin": 1000,
+   "fwMax": 1360
+  },
+  {
+   "id": "wh-bridge",
+   "name": "Welcome Hub Bridge",
+   "repo": "geodox/ps5-wh-widgets",
+   "category": "Tools",
+   "asset": "wh_bridge\\.elf$",
+   "description": "Custom widgets on the Welcome Hub and in the Control Center (J13 Hub widgets run on it).",
+   "fwMin": 1120,
+   "fwMax": 1360
   },
   {
    "id": "liveshell",
@@ -293,7 +305,9 @@
    "name": "PS5 Linux Loader",
    "repo": "ps5-linux/ps5-linux-loader",
    "category": "Tools",
-   "description": "Boots Linux on supported consoles (see its README for firmwares)."
+   "description": "Boots Linux on supported consoles (see its README for firmwares).",
+   "fwMin": 300,
+   "fwMax": 602
   },
   {
    "id": "nativehbl",

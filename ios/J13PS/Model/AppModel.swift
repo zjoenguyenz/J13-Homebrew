@@ -49,6 +49,13 @@ final class AppModel {
     var catalogueMessage = ""
     var refreshing = false
     var lastRefresh: Date? = UserDefaults.standard.object(forKey: "lastRefresh") as? Date
+    var showOtherFirmwares = UserDefaults.standard.bool(forKey: "showOtherFirmwares") {
+        didSet { UserDefaults.standard.set(showOtherFirmwares, forKey: "showOtherFirmwares") }
+    }
+    /// The PS5's firmware as 1360: from J13PS Agent once connected, else the last one seen.
+    var consoleFirmware: Int? {
+        Firmware.number(info?.firmware) ?? (UserDefaults.standard.object(forKey: "consoleFirmware") as? Int)
+    }
 
     // Library on the PS5
     var payloadDir = ""
@@ -56,6 +63,10 @@ final class AppModel {
     var autoload = AutoloadFile(text: "")
     var versions: [String: PayloadVersion] = [:]
     var busy: Set<String> = []     // payload or item ids being worked on
+    var running: [RunningPayload] = []
+    var profiles: [BootProfile] = []
+    var watched: Set<String> = []
+    var pinned: Set<String> = []
     var toast = ""
 
     private let fetcher = CatalogueFetcher()
@@ -75,6 +86,7 @@ final class AppModel {
         guard !host.isEmpty else { connectionMessage = "Enter the PS5's IP address"; return }
         do {
             info = try await client.info()
+            if let fw = Firmware.number(info?.firmware) { UserDefaults.standard.set(fw, forKey: "consoleFirmware") }
             connectionMessage = isPaired ? "Connected to J13PS Agent \(info?.version ?? "")" : "Enter the PIN shown in J13PS > Settings on the PS5"
             if isPaired { await reloadLibrary() }
         } catch {
@@ -127,6 +139,12 @@ final class AppModel {
             files = list.items
             autoload = AutoloadFile(text: try await client.autoload())
             versions = try await client.versions()
+            running = (try? await client.running()) ?? []
+            profiles = (try? await client.profiles()) ?? []
+            watched = Set((try? await client.names("/api/watch")) ?? [])
+            pinned = Set((try? await client.names("/api/pins")) ?? [])
+            UserDefaults.standard.set(try? JSONEncoder().encode(versions), forKey: "lastVersions")
+            UserDefaults.standard.set(files.map(\.name), forKey: "lastFiles")
         } catch {
             toast = error.localizedDescription
         }
@@ -134,8 +152,17 @@ final class AppModel {
 
     var rows: [LibraryRow] {
         let order = autoload.order
-        return files.map { LibraryRow(file: $0, autoloadPosition: (order.firstIndex(of: $0.name) ?? -1) + 1, version: versions[$0.name]?.version ?? "") }
-            .sorted { ($0.autoloadPosition == 0 ? Int.max : $0.autoloadPosition, $0.file.name) < ($1.autoloadPosition == 0 ? Int.max : $1.autoloadPosition, $1.file.name) }
+        let rows: [LibraryRow] = files.map { file in
+            LibraryRow(file: file, autoloadPosition: (order.firstIndex(of: file.name) ?? -1) + 1, version: versions[file.name]?.version ?? "")
+        }
+        return rows.sorted { left, right in
+            let leftPin: Bool = pinned.contains(left.file.name), rightPin: Bool = pinned.contains(right.file.name)
+            if leftPin != rightPin { return leftPin }
+            let leftAuto: Int = left.autoloadPosition == 0 ? Int.max : left.autoloadPosition
+            let rightAuto: Int = right.autoloadPosition == 0 ? Int.max : right.autoloadPosition
+            if leftAuto != rightAuto { return leftAuto < rightAuto }
+            return left.file.name < right.file.name
+        }
     }
 
     var missingAutoload: [String] {
@@ -174,12 +201,81 @@ final class AppModel {
         } catch { toast = error.localizedDescription }
     }
 
+    func runningProcess(_ name: String) -> RunningPayload? { running.first { $0.file == name } }
+
+    func stop(_ name: String) async {
+        guard let process = runningProcess(name) else { return }
+        do { try await client.stop(pid: process.pid); toast = "\(name) stopped"; running = (try? await client.running()) ?? running }
+        catch { toast = error.localizedDescription }
+    }
+
+    func rollback(_ name: String) async {
+        do { try await client.rollback(name: name); toast = "\(name) is back to the previous version"; await reloadLibrary() }
+        catch { toast = error.localizedDescription }
+    }
+
+    func setWatched(_ name: String, on: Bool) async {
+        var next = watched
+        if on { next.insert(name) } else { next.remove(name) }
+        do { try await client.setNames("/api/watch", next.sorted()); watched = next; toast = on ? "J13PS Agent reloads \(name) if it stops" : "\(name) is not watched" }
+        catch { toast = error.localizedDescription }
+    }
+
+    func setPinned(_ name: String, on: Bool) async {
+        var next = pinned
+        if on { next.insert(name) } else { next.remove(name) }
+        do { try await client.setNames("/api/pins", next.sorted()); pinned = next } catch { toast = error.localizedDescription }
+    }
+
+    // MARK: boot profiles
+
+    func runProfile(_ id: String, name: String) async {
+        busy.insert("profile:" + id); defer { busy.remove("profile:" + id) }
+        do {
+            let result = try await client.boot(profile: id)
+            let failed = result.results.filter { !$0.ok }.map(\.name)
+            toast = "\(name): \(result.loaded) loaded" + (failed.isEmpty ? "" : ", failed: " + failed.joined(separator: ", "))
+            running = (try? await client.running()) ?? running
+        } catch { toast = error.localizedDescription }
+    }
+
+    func applyProfile(_ profile: BootProfile) async {
+        do { try await client.apply(profile: profile.id); toast = "\(profile.name) is now the boot list"; await reloadLibrary() }
+        catch { toast = error.localizedDescription }
+    }
+
+    func saveCurrentAutoload(as name: String) async {
+        let id = String(name.lowercased().map { $0.isLetter || $0.isNumber ? $0 : "-" }.prefix(24))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        guard !id.isEmpty, id != "autoload" else { toast = "Choose another name"; return }
+        let kept: [AutoloadFile.Line] = autoload.lines.filter { (line: AutoloadFile.Line) -> Bool in line.kind != .comment }
+        let body: String = kept.map { $0.raw }.joined(separator: "\n")
+        do { try await client.saveProfile(id: id, text: "# \(name)\n" + body); profiles = (try? await client.profiles()) ?? profiles; toast = "Saved \(name)" }
+        catch { toast = error.localizedDescription }
+    }
+
+    func deleteProfile(_ profile: BootProfile) async {
+        do { try await client.deleteProfile(id: profile.id); profiles.removeAll { $0.id == profile.id } } catch { toast = error.localizedDescription }
+    }
+
     // MARK: catalogue
 
     func status(of item: CatalogueItem) -> ItemStatus {
         guard let file = item.file, item.phoneInstallable else { return .unavailable }
-        guard files.contains(where: { $0.name == file.name }) else { return .get }
-        return versions[file.name]?.version == item.version ? .installed : .update
+        let names: [String] = files.isEmpty ? (UserDefaults.standard.stringArray(forKey: "lastFiles") ?? []) : files.map(\.name)
+        guard names.contains(file.name) else { return .get }
+        var known = versions
+        if known.isEmpty, let data = UserDefaults.standard.data(forKey: "lastVersions"),
+           let saved = try? JSONDecoder().decode([String: PayloadVersion].self, from: data) { known = saved }
+        return known[file.name]?.version == item.version ? .installed : .update
+    }
+
+    var updates: [CatalogueItem] { items.filter { status(of: $0) == .update && $0.compatibility(with: consoleFirmware) != .no } }
+
+    func updateAll() async {
+        let list = updates
+        for item in list { await install(item, loadAfter: false) }
+        toast = list.isEmpty ? "Everything is up to date" : "\(list.count) payload(s) updated"
     }
 
     func refreshCatalogue() async {
@@ -204,6 +300,7 @@ final class AppModel {
         for source in config.sources {
             if let repo = source.repo?.lowercased(), var fromFeed = feedRepos.removeValue(forKey: repo) {
                 fromFeed.id = source.id; fromFeed.name = source.name; fromFeed.category = source.category
+                if fromFeed.fwMin == nil && fromFeed.fwMax == nil { fromFeed.fwMin = source.fwMin; fromFeed.fwMax = source.fwMax }
                 if let text = source.description, !text.isEmpty { fromFeed.summary = text }
                 result.append(fromFeed)
             } else {

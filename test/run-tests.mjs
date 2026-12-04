@@ -5,9 +5,10 @@ import {rankAssets, pickAsset, pickRelease, kindOf, safeFileName, ago} from '../
 import {mergeSources, BUILTIN_SOURCES, parseSourcesText, iconOf} from '../state/sources.js';
 import {trimRelease} from '../state/github.js';
 import {createStore} from '../state/store.js';
-import {parseFeed, repoOf, normalizeCategory} from '../state/feeds.js';
+import {parseFeed, repoOf, normalizeCategory, fwNumber, parseFirmwareRange, compatibility} from '../state/feeds.js';
 import {parseAutoload, serializeAutoload, autoloadOrder, addToAutoload, removeFromAutoload, moveInAutoload} from '../state/autoload.js';
 import {createLibrary, validPayloadName} from '../state/library.js';
+import {installWidgets, widgetList} from '../state/widgets.js';
 
 let passed = 0;
 async function test(name, fn) {
@@ -219,6 +220,8 @@ await test('payload job: download, move into payload dir, record install, keep .
   const {store: store2, fs: fs2} = makeStore({fs, routes: githubRoutes(releasesFor, '"e2"')});
   await store2.refresh({force: true});
   assert.equal(store2.entry('ftpsrv').status, 'update');
+  const summary = JSON.parse(fs2.files.get('/data/j13ps-hb/updates.json'));
+  assert.deepEqual(summary.updates.map(u => [u.id, u.installed, u.latest]), [['ftpsrv', 'v0.15', 'v0.16']]);
   store2.enqueue('ftpsrv');
   await until(() => store2.jobs()[0].state === 'done');
   assert.ok(fs2.files.has('/data/ps5_autoloader/ftpsrv-ps5.elf.old'));
@@ -381,6 +384,76 @@ await test('payload job records the version and can load after download', async 
   assert.deepEqual(loaded, ['ftpsrv-ps5.elf']);
   assert.match(store.jobs()[0].message, /and loaded/);
   assert.equal(lib.versions()['ftpsrv-ps5.elf'].version, store.entry('ftpsrv').release.tag);
+});
+
+// ---------------- firmware ----------------
+await test('firmware numbers and ranges', () => {
+  assert.equal(fwNumber('13.60'), 1360); assert.equal(fwNumber('13.6'), 1360); assert.equal(fwNumber('13600007'), 1360);
+  assert.equal(fwNumber('FW 7.61'), 761); assert.equal(fwNumber(''), null);
+  assert.deepEqual(parseFirmwareRange({fw: '10.00-13.60'}), {min: 1000, max: 1360});
+  assert.deepEqual(parseFirmwareRange({fw: ['11.20', '13.40', '13.60']}), {min: 1120, max: 1360});
+  assert.deepEqual(parseFirmwareRange({min_fw: '3.00', max_fw: '7.61'}), {min: 300, max: 761});
+  assert.deepEqual(parseFirmwareRange({firmware: '7.00+'}), {min: 700, max: null});
+  assert.equal(parseFirmwareRange({name: 'x'}), null);
+  assert.equal(compatibility({min: 1000, max: 1360}, 1360), 'yes');
+  assert.equal(compatibility({min: 300, max: 602}, 1360), 'no');
+  assert.equal(compatibility(null, 1360), 'unknown');
+  assert.equal(compatibility({min: 300, max: 602}, null), 'unknown');
+});
+
+await test('the store hides projects stated not to support the console firmware', async () => {
+  const feed = [
+    {name: 'Old Only', version: '1', url: 'https://github.com/a/old-only/releases/download/1/old.elf', fw_min: '3.00', fw_max: '7.61'},
+    {name: 'Fits', version: '1', url: 'https://github.com/a/fits/releases/download/1/fits.elf', fw: '7.00-13.60'},
+  ];
+  const fs = fakeFs();
+  const http = fakeHttp(url => url.includes('itsPLK') ? {status: 200, body: feed} : {status: 404, body: {}});
+  const store = createStore({FileSystem: fs, http, consoleFirmware: () => 1360, Downloads: {}, Packages: {}, Archives: {}, sleep: async () => {}});
+  await store.refresh({force: true});
+  const shown = store.entries({forConsole: true}).map(e => e.source.id);
+  assert.ok(shown.includes('fits')); assert.ok(!shown.includes('old-only'));
+  assert.ok(!shown.includes('ps5-linux-loader'));      // built-in fw 3.00-6.02
+  assert.ok(shown.includes('welcome-hub'));            // built-in fw 10.00-13.60
+  assert.ok(shown.includes('ftpsrv'));                 // not stated: kept (untested)
+  assert.equal(store.entry('fits').compat, 'yes'); assert.equal(store.entry('ftpsrv').compat, 'unknown');
+  store.setShowIncompatible(true);
+  assert.ok(store.entries({forConsole: true}).some(e => e.source.id === 'old-only'));
+});
+
+await test('library: pins, keep running, rollback, profiles', () => {
+  const fs = fakeFs();
+  const dir = '/data/ps5_autoloader';
+  fs.mkdir(dir);
+  fs.writeFile(`${dir}/a.elf`, 'NEW'); fs.writeFile(`${dir}/a.elf.old`, 'OLD'); fs.writeFile(`${dir}/b.elf`, 'B');
+  fs.writeFile(`${dir}/autoload.txt`, '!1000\na.elf\n');
+  const lib = createLibrary({FileSystem: fs, payloadDir: () => dir});
+  lib.setPinned('b.elf', true);
+  assert.equal(lib.list()[0].name, 'b.elf');                       // pinned first
+  assert.equal(lib.list().find(i => i.name === 'a.elf').hasOld, true);
+  lib.setWatched('a.elf', true);
+  assert.equal(lib.list().find(i => i.name === 'a.elf').watched, true);
+  lib.setWatched('a.elf', false);
+  assert.equal(fs.files.get('/data/j13ps-hb/watch.txt').trim(), '');
+  lib.rollback('a.elf');
+  assert.equal(fs.files.get(`${dir}/a.elf`), 'OLD'); assert.equal(fs.files.get(`${dir}/a.elf.old`), 'NEW');
+  assert.throws(() => lib.rollback('b.elf'), /No previous version/);
+  lib.saveProfile('game', 'Game');
+  assert.deepEqual(lib.profiles().map(p => [p.id, p.name, p.payloads]), [['game', 'Game', ['a.elf']]]);
+  fs.writeFile(`${dir}/autoload.txt`, 'b.elf\n');
+  lib.applyProfile('game');
+  assert.equal(fs.files.get(`${dir}/autoload.txt`), '# Game\n!1000\na.elf\n');
+  assert.equal(fs.files.get(`${dir}/autoload.txt.bak`), 'b.elf\n');
+  assert.throws(() => lib.saveProfile('autoload', 'x'), /Invalid/);
+});
+
+await test('J13 Hub widgets install into /data/wh-widgets and keep settings', () => {
+  const fs = fakeFs();
+  fs.mkdir('/data/wh-widgets/j13.lunar'); fs.writeFile('/data/wh-widgets/j13.lunar/.settings.json', '{"accents":false}');
+  const first = installWidgets(fs);
+  assert.equal(first.installed, widgetList().length);
+  assert.ok(fs.files.get('/data/wh-widgets/j13.payloads/widget.js').includes('wh.register'));
+  assert.equal(fs.files.get('/data/wh-widgets/j13.lunar/.settings.json'), '{"accents":false}');
+  assert.deepEqual(installWidgets(fs), {installed: 0, updated: 0});
 });
 
 console.log(`\n${passed} passed${process.exitCode ? ', some FAILED' : ''}`);

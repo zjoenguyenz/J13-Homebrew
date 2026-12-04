@@ -35,7 +35,10 @@ const ui = await import('../index.jsx');
 const {store, log, library, agent} = ui.bootOnce(() => {});
 const fsm = globalThis.__mockNative.FileSystem;
 fsm.mkdir('/data/ps5_autoloader');
-fsm.readDir = p => p === '/data/ps5_autoloader' ? [{name: 'kstuff.elf', isFile: true, size: 90000}, {name: 'ftpsrv-ps5.elf', isFile: true, size: 120000}] : [];
+fsm.readDir = p => p === '/data/ps5_autoloader' ? [{name: 'kstuff.elf', isFile: true, size: 90000}, {name: 'ftpsrv-ps5.elf', isFile: true, size: 120000}, {name: 'ftpsrv-ps5.elf.old', isFile: true, size: 110000}] : p === '/data/j13ps-hb/profiles' ? [{name: 'game.txt', isFile: true}] : [];
+fsm.writeFile('/data/j13ps-hb/profiles/game.txt', '# Game\n!1000\nkstuff.elf\n');
+fsm.writeFile('/data/j13ps-hb/pins.txt', 'ftpsrv-ps5.elf\n');
+fsm.writeFile('/data/j13ps-hb/watch.txt', 'kstuff.elf\n');
 fsm.writeFile('/data/ps5_autoloader/autoload.txt', '!1000\nkstuff.elf\n');
 fsm.writeFile('/data/j13ps-hb/agent-pin.txt', '4821');
 const check = (label, element) => {
@@ -61,6 +64,6 @@ if (!html.includes('Cancel') || !html.includes('width')) throw new Error('downlo
 check('Detail while busy', React.createElement(ui.DetailPage, {store, id: 'ftpsrv', onClose() {}, onMessage() {}}));
 check('Settings', React.createElement(ui.SettingsPage, {store, log, agent, onMessage() {}}));
 html = check('Payloads', React.createElement(ui.PayloadsPage, {store, library, agent, onMessage() {}}));
-if (!html.includes('Auto #1') || !html.includes('kstuff.elf') || !html.includes('Load now')) throw new Error('payloads page');
+for (const want of ['Auto #1', 'kstuff.elf', 'Load now', 'Load Game (1)', 'Boot with Game', 'Roll back to previous', 'keep running', '* ftpsrv-ps5.elf']) if (!html.includes(want)) throw new Error('payloads page lacks ' + want);
 check('Downloads (empty)', React.createElement(ui.DownloadsPage, {store: {...store, jobs: () => []}}));
 console.log('smoke ok');

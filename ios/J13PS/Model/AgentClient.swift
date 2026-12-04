@@ -8,6 +8,7 @@ struct AgentInfo: Codable, Equatable, Sendable {
     var port: Int
     var address: String
     var dir: String
+    var firmware: String?
     var paired: Bool
 }
 
@@ -15,8 +16,30 @@ struct PayloadFile: Codable, Identifiable, Hashable, Sendable {
     var name: String
     var size: Int64
     var mtime: Int64
+    var hasOld: Bool?
     var id: String { name }
 }
+
+struct RunningPayload: Codable, Hashable, Sendable {
+    var pid: Int
+    var name: String
+    var file: String
+}
+
+struct BootProfile: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var payloads: Int
+}
+
+struct BootResult: Codable, Sendable {
+    struct Item: Codable, Sendable { var name: String; var ok: Bool; var error: String? }
+    var results: [Item]
+    var loaded: Int
+    var failed: Int
+}
+
+private struct ItemsOf<T: Codable & Sendable>: Codable, Sendable { var items: [T] }
 
 struct PayloadList: Codable, Sendable {
     var dir: String
@@ -104,6 +127,49 @@ struct AgentClient: Sendable {
     func versions() async throws -> [String: PayloadVersion] {
         let data = try await send("/api/versions")
         return (try? JSONDecoder().decode([String: PayloadVersion].self, from: data)) ?? [:]
+    }
+
+    func running() async throws -> [RunningPayload] {
+        try JSONDecoder().decode(ItemsOf<RunningPayload>.self, from: try await send("/api/running")).items
+    }
+
+    func stop(pid: Int) async throws {
+        _ = try await send("/api/stop?pid=\(pid)", method: "POST", body: Data())
+    }
+
+    func rollback(name: String) async throws {
+        _ = try await send("/api/rollback?\(Self.query(name))", method: "POST", body: Data())
+    }
+
+    func profiles() async throws -> [BootProfile] {
+        try JSONDecoder().decode(ItemsOf<BootProfile>.self, from: try await send("/api/profiles")).items
+    }
+
+    func saveProfile(id: String, text: String) async throws {
+        _ = try await send("/api/profile?id=\(id)", method: "PUT", body: Data(text.utf8), contentType: "text/plain")
+    }
+
+    func deleteProfile(id: String) async throws {
+        _ = try await send("/api/profile?id=\(id)", method: "DELETE")
+    }
+
+    func boot(profile: String) async throws -> BootResult {
+        try JSONDecoder().decode(BootResult.self, from: try await send("/api/boot?profile=\(profile)", method: "POST", body: Data(), timeout: 60))
+    }
+
+    func apply(profile: String) async throws {
+        _ = try await send("/api/apply?profile=\(profile)", method: "POST", body: Data())
+    }
+
+    /// watch.txt / pins.txt: one payload name per line.
+    func names(_ path: String) async throws -> [String] {
+        String(decoding: try await send(path), as: UTF8.self).split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " notify", with: "") }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+    }
+
+    func setNames(_ path: String, _ names: [String]) async throws {
+        _ = try await send(path, method: "PUT", body: Data((names.joined(separator: "\n") + "\n").utf8), contentType: "text/plain")
     }
 
     func setVersions(_ versions: [String: PayloadVersion]) async throws {

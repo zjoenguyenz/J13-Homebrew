@@ -4,6 +4,9 @@ import SwiftUI
 struct PayloadsView: View {
     @Environment(AppModel.self) private var model
     @State private var confirmDelete: String?
+    @State private var confirmStop: String?
+    @State private var newProfileName = ""
+    @State private var askingProfileName = false
 
     var body: some View {
         NavigationStack {
@@ -20,6 +23,20 @@ struct PayloadsView: View {
                 if model.isPaired { EditButton() }
             }
             .refreshable { await model.reloadLibrary() }
+            .confirmationDialog("Stop \(confirmStop ?? "")?", isPresented: Binding(get: { confirmStop != nil }, set: { if !$0 { confirmStop = nil } }),
+                                titleVisibility: .visible) {
+                Button("Stop payload", role: .destructive) {
+                    if let name = confirmStop { Task { await model.stop(name) } }
+                    confirmStop = nil
+                }
+            } message: {
+                Text("The payload ends now. It loads again at the next boot if it is in autoload.")
+            }
+            .alert("Save the autoload list as", isPresented: $askingProfileName) {
+                TextField("Name, e.g. Game", text: $newProfileName)
+                Button("Save") { let name = newProfileName; newProfileName = ""; Task { await model.saveCurrentAutoload(as: name) } }
+                Button("Cancel", role: .cancel) { newProfileName = "" }
+            }
             .confirmationDialog("Delete \(confirmDelete ?? "")?", isPresented: Binding(get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } }),
                                 titleVisibility: .visible) {
                 Button("Delete from the PS5", role: .destructive) {
@@ -37,6 +54,35 @@ struct PayloadsView: View {
         let auto = rows.filter { $0.autoloadPosition > 0 }
         let manual = rows.filter { $0.autoloadPosition == 0 }
         return List {
+            Section {
+                Button {
+                    Task { await model.runProfile("autoload", name: "Autoload list") }
+                } label: {
+                    Label("Load the autoload list now", systemImage: "play.circle.fill")
+                }
+                .disabled(model.busy.contains("profile:autoload"))
+                ForEach(model.profiles) { profile in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(profile.name).font(.headline)
+                            Text("\(profile.payloads) payloads").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Load") { Task { await model.runProfile(profile.id, name: profile.name) } }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(model.busy.contains("profile:" + profile.id))
+                        Menu {
+                            Button("Boot with this set") { Task { await model.applyProfile(profile) } }
+                            Button("Delete", role: .destructive) { Task { await model.deleteProfile(profile) } }
+                        } label: { Image(systemName: "ellipsis.circle") }
+                    }
+                }
+                Button { askingProfileName = true } label: { Label("Save the autoload list as a profile", systemImage: "plus") }
+            } header: {
+                Text("Boot profiles")
+            } footer: {
+                Text("Load runs a set now, in order. \"Boot with this set\" makes it the autoload list (the old list is kept as autoload.txt.bak).")
+            }
             Section {
                 ForEach(auto) { row in rowView(row) }
                     .onMove { from, to in
@@ -70,6 +116,7 @@ struct PayloadsView: View {
     private func rowView(_ row: LibraryRow) -> some View {
         let name = row.file.name
         let isLua = name.lowercased().hasSuffix(".lua")
+        let process = model.runningProcess(name)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -78,18 +125,33 @@ struct PayloadsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
+                if model.pinned.contains(name) { Image(systemName: "pin.fill").foregroundStyle(Theme.accent) }
+                if process != nil { Text("running").font(.caption).foregroundStyle(Theme.ok) }
                 if row.autoloadPosition > 0 { Text("#\(row.autoloadPosition)").font(.caption.monospacedDigit()).foregroundStyle(Theme.ok) }
             }
             HStack {
-                Button(isLua ? "Lua" : "Load now") { Task { await model.load(name) } }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(isLua || model.busy.contains(name))
+                if process != nil {
+                    Button("Stop", role: .destructive) { confirmStop = name }
+                        .buttonStyle(.bordered)
+                } else {
+                    Button(isLua ? "Lua" : "Load now") { Task { await model.load(name) } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isLua || model.busy.contains(name))
+                }
                 Toggle("Autoload", isOn: Binding(get: { row.autoloadPosition > 0 }, set: { on in Task { await model.setAutoload(name, on: on) } }))
                     .toggleStyle(.button)
                     .disabled(AutoloadFile.neverAutoload(name))
                 Spacer()
-                Button(role: .destructive) { confirmDelete = name } label: { Image(systemName: "trash") }
-                    .buttonStyle(.borderless)
+                Menu {
+                    Button(model.pinned.contains(name) ? "Unpin" : "Pin to top") { Task { await model.setPinned(name, on: !model.pinned.contains(name)) } }
+                    Button(model.watched.contains(name) ? "Keep running: turn off" : "Keep running (reload if it stops)") {
+                        Task { await model.setWatched(name, on: !model.watched.contains(name)) }
+                    }
+                    if row.file.hasOld == true {
+                        Button("Roll back to the previous version") { Task { await model.rollback(name) } }
+                    }
+                    Button("Delete", role: .destructive) { confirmDelete = name }
+                } label: { Image(systemName: "ellipsis.circle").font(.title3) }
             }
         }
         .padding(.vertical, 4)

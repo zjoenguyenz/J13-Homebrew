@@ -74,8 +74,47 @@ export function parseFeed(json, feedId = 'feed') {
       category: normalizeCategory(pick(raw, ['category', 'type', 'group']) || `${name} ${pick(raw, ['description']) || ''}`),
       checksum: String(pick(raw, ['checksum', 'sha256', 'digest']) || ''),
       updated: String(pick(raw, ['updated', 'last_updated', 'lastUpdated', 'date']) || ''),
+      firmware: parseFirmwareRange(raw),
       feed: feedId,
     });
   }
   return out;
+}
+
+// ---------------------------------------------------------------- firmware ranges
+// "13.60" -> 1360. Accepts "13.60", "13.6", 13.6, "13600007" (sdk style), "FW 13.60".
+export function fwNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const text = String(value).trim();
+  if (/^\d{7,8}$/.test(text)) { const n = Number(text); return Math.floor(n / 1e6) * 100 + Math.floor(n / 1e4) % 100; }
+  const match = /(\d{1,2})\.(\d{1,2})/.exec(text);
+  if (!match) return /^\d{1,2}$/.test(text) ? Number(text) * 100 : null;
+  return Number(match[1]) * 100 + Number(match[2].padEnd(2, '0'));
+}
+
+/** {min, max} (either may be null) from the usual field spellings, or null when unknown. */
+export function parseFirmwareRange(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  let min = fwNumber(raw.fw_min ?? raw.min_fw ?? raw.minFw ?? raw.fwMin ?? raw.firmware_min ?? raw.minFirmware);
+  let max = fwNumber(raw.fw_max ?? raw.max_fw ?? raw.maxFw ?? raw.fwMax ?? raw.firmware_max ?? raw.maxFirmware);
+  const range = raw.fw ?? raw.firmware ?? raw.fw_range ?? raw.fwRange ?? raw.firmwares ?? raw.supported_fw;
+  if (range && min === null && max === null) {
+    if (Array.isArray(range)) {
+      const values = range.map(fwNumber).filter(v => v !== null);
+      if (values.length) { min = Math.min(...values); max = Math.max(...values); }
+    } else {
+      const parts = String(range).split(/\s*(?:-|–|to|~)\s*/);
+      min = fwNumber(parts[0]);
+      max = parts.length > 1 ? fwNumber(parts[1]) : (/\+$/.test(String(range).trim()) ? null : min);
+    }
+  }
+  return min === null && max === null ? null : {min, max};
+}
+
+/** 'yes' | 'no' | 'unknown' for a console firmware number (e.g. 1360). */
+export function compatibility(range, consoleFw) {
+  if (!range || !consoleFw) return 'unknown';
+  if (range.min !== null && consoleFw < range.min) return 'no';
+  if (range.max !== null && consoleFw > range.max) return 'no';
+  return 'yes';
 }

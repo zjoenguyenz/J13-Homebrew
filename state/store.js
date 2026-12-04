@@ -15,7 +15,7 @@
 
 import {createGitHub} from './github.js';
 import {BUILTIN_SOURCES, mergeSources, parseSourcesText} from './sources.js';
-import {DEFAULT_FEEDS, parseFeed} from './feeds.js';
+import {DEFAULT_FEEDS, parseFeed, parseFirmwareRange, compatibility} from './feeds.js';
 import {pickRelease, pickAsset, rankAssets, actionKind, safeFileName, kindOf, formatBytes} from './assets.js';
 
 export const ROOT = '/data/j13ps-hb';
@@ -31,9 +31,9 @@ const SPACE_MARGIN = 256 * 1024 * 1024;
 
 const ACTIVE_STATES = ['queued', 'downloading', 'extracting', 'installing', 'moving'];
 
-export function createStore({Downloads, FileSystem, Packages, Archives, Power, Notifications, http, library = null, agent = null, log = () => {}, onChange = () => {}, now = () => Date.now(), sleep = ms => new Promise(resolve => setTimeout(resolve, ms))}) {
+export function createStore({Downloads, FileSystem, Packages, Archives, Power, Notifications, http, library = null, agent = null, consoleFirmware = () => null, log = () => {}, onChange = () => {}, now = () => Date.now(), sleep = ms => new Promise(resolve => setTimeout(resolve, ms))}) {
   const github = createGitHub({http, log});
-  let state = {version: 2, cache: {}, feedCache: {}, installed: {}, lastRefresh: 0, settings: {payloadDir: DEFAULT_PAYLOAD_DIR, feeds: DEFAULT_FEEDS, feedsOn: true}};
+  let state = {version: 2, cache: {}, feedCache: {}, installed: {}, lastRefresh: 0, settings: {payloadDir: DEFAULT_PAYLOAD_DIR, feeds: DEFAULT_FEEDS, feedsOn: true, showIncompatible: false}};
   let ownSources = BUILTIN_SOURCES; // built-in + the owner's sources.json
   let sources = BUILTIN_SOURCES;    // ownSources + feed entries
   let sourcesNote = 'built-in list';
@@ -185,11 +185,22 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
     else if (!installed) status = 'new';
     else status = installed.tag === release.tag ? 'installed' : 'update';
     const job = [...jobs].reverse().find(item => item.sourceId === source.id) || null;
-    return {source, release, asset, installed, status, error: cached?.error || null, fetchedAt: cached?.fetchedAt || 0, job};
+    const range = source.feedItem?.firmware || parseFirmwareRange(source);
+    const compat = compatibility(range, consoleFirmware());
+    return {source, release, asset, installed, status, error: cached?.error || null, fetchedAt: cached?.fetchedAt || 0, job, range, compat};
   }
 
-  function entries() {
-    return sources.map(entryOf);
+  /** Every entry; with `forConsole`, entries stated not to support this console's firmware are left out
+   *  unless the owner turned "Show all firmwares" on. Untested ones stay. */
+  function entries({forConsole = false} = {}) {
+    const all = sources.map(entryOf);
+    return forConsole && !state.settings.showIncompatible ? all.filter(item => item.compat !== 'no') : all;
+  }
+
+  function setShowIncompatible(on) {
+    state.settings.showIncompatible = !!on;
+    persist();
+    changed();
   }
 
   function entry(id) {
@@ -239,12 +250,25 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
       }
       state.lastRefresh = now();
       persist();
+      writeUpdatesSummary();
       refreshNote = `${sources.length} projects · ${updated} changed${failed ? ` · ${failed} failed` : ''}`;
       log('[store] refresh done:', refreshNote);
       return refreshNote;
     } finally {
       refreshing = false;
       changed();
+    }
+  }
+
+  // /data/j13ps-hb/updates.json: what the J13 Updates widget and the phone show.
+  function writeUpdatesSummary() {
+    try {
+      const updates = entries().filter(item => item.status === 'update')
+        .map(item => ({id: item.source.id, name: item.source.name, installed: item.installed?.tag || '', latest: item.release?.tag || ''}));
+      ensureDir(ROOT);
+      FileSystem.writeFile(`${ROOT}/updates.json`, JSON.stringify({checkedAt: now(), projects: sources.length, updates}), {sync: true});
+    } catch (error) {
+      log('[store] updates summary', error.message);
     }
   }
 
@@ -282,6 +306,16 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
     changed();
     pump();
     return job;
+  }
+
+  /** Queues every project with a newer version (that this console can run). Returns how many. */
+  function updateAll() {
+    let queued = 0;
+    for (const item of entries({forConsole: true})) {
+      if (item.status !== 'update') continue;
+      try { enqueue(item.source.id); queued++; } catch (error) { log('[store] update all', item.source.id, error.message); }
+    }
+    return queued;
   }
 
   function cancel(jobId) {
@@ -543,7 +577,8 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
 
   return {
     entries, entry, filesOf, refresh, refreshIfStale, reloadSources, importSourcesFromUsb,
-    enqueue, cancel, retry, clearFinished, setPayloadDir, setFeedsOn, feedStatus,
+    enqueue, updateAll, cancel, retry, clearFinished, setPayloadDir, setFeedsOn, feedStatus, setShowIncompatible,
+    showIncompatible: () => !!state.settings.showIncompatible,
     feedsOn: () => state.settings.feedsOn !== false,
     jobs: () => jobs.map(job => ({...job})),
     busy: () => !!running,

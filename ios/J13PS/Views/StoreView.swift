@@ -46,10 +46,21 @@ struct StoreView: View {
     @State private var category = "All"
 
     private var visible: [CatalogueItem] {
-        model.items.filter { item in
-            (category == "All" || item.category == category) &&
-            (search.isEmpty || item.name.localizedCaseInsensitiveContains(search) || item.summary.localizedCaseInsensitiveContains(search))
-        }
+        let firmware: Int? = model.consoleFirmware
+        let showAll: Bool = model.showOtherFirmwares
+        return model.items.filter { item in shows(item, firmware: firmware, showAll: showAll) }
+    }
+
+    private func shows(_ item: CatalogueItem, firmware: Int?, showAll: Bool) -> Bool {
+        if !showAll && item.compatibility(with: firmware) == .no { return false }
+        if category != "All" && item.category != category { return false }
+        if search.isEmpty { return true }
+        return item.name.localizedCaseInsensitiveContains(search) || item.summary.localizedCaseInsensitiveContains(search)
+    }
+
+    private var firmwareToggleTitle: String {
+        if let text = Firmware.text(model.consoleFirmware) { return "Show projects not made for " + text }
+        return "Show every firmware"
     }
 
     var body: some View {
@@ -67,6 +78,11 @@ struct StoreView: View {
                     }
                     .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
                 }
+                Section {
+                    Toggle(isOn: Binding(get: { model.showOtherFirmwares }, set: { model.showOtherFirmwares = $0 })) {
+                        Text(firmwareToggleTitle)
+                    }
+                }
                 Section(model.refreshing ? model.catalogueMessage : "\(visible.count) projects") {
                     ForEach(visible) { item in
                         NavigationLink(value: item) {
@@ -75,7 +91,8 @@ struct StoreView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.name).font(.headline)
                                     Text(item.error ?? item.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                                    Text("\(item.category) · \(item.version.isEmpty ? "—" : item.version)").font(.caption2).foregroundStyle(.tertiary)
+                                    Text("\(item.category) · \(item.version.isEmpty ? "—" : item.version)\(Self.fwTag(item, model.consoleFirmware))")
+                                        .font(.caption2).foregroundStyle(item.compatibility(with: model.consoleFirmware) == .no ? Color.red : Color.secondary)
                                 }
                                 Spacer()
                                 StatusBadge(status: model.status(of: item), busy: model.busy.contains(item.id))
@@ -89,11 +106,26 @@ struct StoreView: View {
             .searchable(text: $search, prompt: "Search payloads and apps")
             .refreshable { await model.refreshCatalogue() }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !model.updates.isEmpty && model.isPaired {
+                        Button("Update all (\(model.updates.count))") { Task { await model.updateAll() } }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     if model.refreshing { ProgressView() }
                     else { Button { Task { await model.refreshCatalogue() } } label: { Image(systemName: "arrow.clockwise") } }
                 }
             }
+        }
+    }
+}
+
+extension StoreView {
+    static func fwTag(_ item: CatalogueItem, _ firmware: Int?) -> String {
+        switch item.compatibility(with: firmware) {
+        case .yes: return " · works on \(Firmware.text(firmware) ?? "")"
+        case .no: return " · not for \(Firmware.text(firmware) ?? "this FW")"
+        case .unknown: return ""
         }
     }
 }
@@ -120,6 +152,7 @@ struct ItemDetailView: View {
                 LabeledContent("Version", value: item.version.isEmpty ? "—" : item.version)
                 if !item.publishedAt.isEmpty { LabeledContent("Released", value: String(item.publishedAt.prefix(10))) }
                 LabeledContent("Source", value: item.origin)
+                LabeledContent("Firmware", value: item.firmwareText ?? "not stated (untested)")
                 if let error = item.error { Text(error).foregroundStyle(.red) }
             }
             if let file = item.file {

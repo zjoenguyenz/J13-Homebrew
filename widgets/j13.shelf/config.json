@@ -1,0 +1,11 @@
+{
+  "id": "j13.shelf",
+  "title": "J13 Homebrew Shelf",
+  "description": "Your homebrew apps from /data/homebrew and USB drives. X opens one.",
+  "iconId": "app_all_apps",
+  "size": 2,
+  "settings": [
+    { "id": "columns", "title": "Cards per row", "type": "choice",
+      "options": [ { "value": "1", "label": "1" }, { "value": "2", "label": "2" } ], "default": "2" }
+  ]
+}

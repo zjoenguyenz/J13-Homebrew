@@ -1,0 +1,9 @@
+{
+  "id": "j13.updates",
+  "title": "J13 Updates",
+  "description": "Shows up in the small row when payloads or apps have new versions. X opens J13PS.",
+  "iconId": "update",
+  "size": 0,
+  "visible": false,
+  "j13psTitleId": "PPSA99421"
+}

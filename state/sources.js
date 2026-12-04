@@ -13,6 +13,7 @@
 //   action      optional: auto (by file type) | payload | pkg | image | archive
 //   prerelease  optional: offer prereleases too
 //   icon        optional image URL (default: the owner's GitHub avatar)
+//   fw          optional firmware range the authors state, e.g. "10.00-13.60" or ["11.20", "13.60"]
 //
 // The owner can add, change or hide entries without a rebuild: put a
 // sources.json (an array of entries; {"id": "...", "disabled": true} hides
@@ -91,8 +92,10 @@ export const BUILTIN_SOURCES = [
     description: 'Web-based cheat trainer for your games.'},
   {id: 'date-time-sync', name: 'Date & Time Sync', repo: 'kerrdec97/ps5-date-time-sync', category: 'Tools',
     description: 'Restores the system clock from public NTP servers.'},
-  {id: 'welcome-hub', name: 'Welcome Hub Activator', repo: 'ghost1372/WelcomeHubActivator', category: 'Tools',
-    description: 'Enables the PS5 Welcome Hub.'},
+  {id: 'welcome-hub', name: 'Welcome Hub Activator', repo: 'ghost1372/WelcomeHubActivator', category: 'Tools', fw: '10.00-13.60',
+    description: 'Enables the PS5 Welcome Hub (fake sign-in needed first).'},
+  {id: 'wh-bridge', name: 'Welcome Hub Bridge', repo: 'geodox/ps5-wh-widgets', category: 'Tools', asset: 'wh_bridge\\.elf$', fw: ['11.20', '13.60'],
+    description: 'Custom widgets on the Welcome Hub and in the Control Center (J13 Hub widgets run on it).'},
   {id: 'liveshell', name: 'LiveShell', repo: 'ZiZc3/LiveShell', category: 'Tools',
     description: 'Animated backgrounds for the home screen.'},
   {id: 'neoenabler', name: 'NeoEnabler', repo: 'gasb07/NeoEnabler', category: 'Tools',
@@ -101,7 +104,7 @@ export const BUILTIN_SOURCES = [
     description: 'Control-centre overlay that homebrew can add tiles to.'},
   {id: 'ps5console', name: 'PS5 Console', repo: 'junleb/ps5console', category: 'Tools',
     description: 'All-in-one control centre: FTP, fan control, ELF manager in one web UI.'},
-  {id: 'ps5-linux-loader', name: 'PS5 Linux Loader', repo: 'ps5-linux/ps5-linux-loader', category: 'Tools',
+  {id: 'ps5-linux-loader', name: 'PS5 Linux Loader', repo: 'ps5-linux/ps5-linux-loader', category: 'Tools', fw: '3.00-6.02',
     description: 'Boots Linux on supported consoles (see its README for firmwares).'},
   // ---- Apps and emulators
   {id: 'nativehbl', name: 'Native Homebrew Launcher', repo: 'Rufidj/Nativehbl', category: 'Apps',

@@ -17,6 +17,7 @@ export const Sound = {play: () => true};
 export let registered = null;
 export const AppRegistry = {registerComponent: (name, fn) => { registered = fn(); }};
 export const Power = {keepAwake() {}};
+export const DeviceInfo = {get: () => ({firmware: '13.60'})};
 export const Notifications = {show() { return true; }};
 export const native = globalThis.__mockNative;
 export const FileSystem = native.FileSystem;

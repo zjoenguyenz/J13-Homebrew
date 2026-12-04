@@ -11,7 +11,7 @@
 import {useEffect, useState} from 'react';
 import {
   AppRegistry, View, Text, ScrollView, FocusScope, useFocus,
-  Http, Downloads, FileSystem, Packages, Archives, Power, Notifications,
+  Http, Downloads, FileSystem, Packages, Archives, Power, Notifications, DeviceInfo,
 } from '@ps5-react/core';
 import {useInterfaceSounds} from './sounds.js';
 import {createHttpAdapter} from './state/http.js';
@@ -19,7 +19,9 @@ import {createLog} from './state/log.js';
 import {createStore, DEFAULT_PAYLOAD_DIR} from './state/store.js';
 import {createLibrary} from './state/library.js';
 import {createAgentClient, AGENT_PORT} from './state/agent.js';
+import {installWidgets, widgetList, WIDGETS_DIR} from './state/widgets.js';
 import {CATEGORIES, iconOf} from './state/sources.js';
+import {fwNumber} from './state/feeds.js';
 import {KIND_INFO, formatBytes, ago} from './state/assets.js';
 import {Button, PrimaryButton, Badge, Progress, Icon, Section, jobLine, plainText, hint, small, body} from './ui.jsx';
 
@@ -35,12 +37,21 @@ function bootOnce(notify) {
   let store = null;
   const library = createLibrary({FileSystem, payloadDir: () => store?.settings().payloadDir || DEFAULT_PAYLOAD_DIR, log: log.log});
   const agent = createAgentClient({http, Packages, FileSystem, log: log.log});
+  // The console's firmware ("13.60"): the store hides projects stated not to support it,
+  // and J13PS Agent / the phone read it from device.json.
+  let firmware = null;
+  try { firmware = DeviceInfo.get().firmware || null; } catch { firmware = null; }
+  try {
+    FileSystem.mkdir('/data/j13ps-hb', {recursive: true});
+    FileSystem.writeFile('/data/j13ps-hb/device.json', JSON.stringify({firmware}), {sync: true});
+  } catch (error) { log.log('[homebrew] device.json', error.message); }
   store = createStore({
     http, Downloads, FileSystem, Packages, Archives, Power, Notifications, library, agent,
+    consoleFirmware: () => fwNumber(firmware),
     log: log.log, onChange: () => notify(),
   });
   log.log(`[homebrew] J13PS Homebrew ${VERSION} up, ${store.entries().length} sources (${store.sourcesNote()})`);
-  boot = {log, store, library, agent};
+  boot = {log, store, library, agent, firmware};
   return boot;
 }
 
@@ -66,7 +77,9 @@ function Card({entry, onOpen}) {
         <Icon uri={iconOf(source)} />
         <View className="flex-1 gap-1">
           <Text className="font-inter text-lg text-white truncate">{source.name}</Text>
-          <Text className="font-inter text-xs text-muted truncate">{source.category}</Text>
+          <Text className={`font-inter text-xs truncate ${entry.compat === 'no' ? 'text-bad' : 'text-muted'}`}>
+            {`${source.category}${entry.compat === 'yes' ? ' · works on this FW' : entry.compat === 'no' ? ' · not for this FW' : ''}`}
+          </Text>
         </View>
       </View>
       <View className="flex-row items-center justify-between">
@@ -77,13 +90,19 @@ function Card({entry, onOpen}) {
   );
 }
 
-function StorePage({store, category, onOpen}) {
-  const list = store.entries().filter(entry => category === 'All' || entry.source.category === category);
+function StorePage({store, category, onOpen, onMessage = () => {}}) {
+  const list = store.entries({forConsole: true}).filter(entry => category === 'All' || entry.source.category === category);
+  const hidden = store.entries().length - store.entries({forConsole: true}).length;
   const updates = list.filter(entry => entry.status === 'update').length;
   return (
     <View className="flex-1 gap-4">
+      {updates ? (
+        <View className="flex-row gap-3 items-center">
+          <PrimaryButton label={`Update all (${updates})`} onPress={() => onMessage(`${store.updateAll()} update(s) added to Downloads`)} />
+        </View>
+      ) : null}
       <Text style={small}>
-        {`${category} · ${list.length} projects${updates ? ` · ${updates} update${updates > 1 ? 's' : ''}` : ''}    Triangle: next category`}
+        {`${category} · ${list.length} projects${updates ? ` · ${updates} update${updates > 1 ? 's' : ''}` : ''}${hidden ? ` · ${hidden} hidden (not for this firmware)` : ''}    Triangle: next category`}
       </Text>
       <ScrollView className="flex-1" revealInsets={{top: 12, bottom: 12, left: 12, right: 12}}>
         <View className="flex-row flex-wrap gap-4 p-2 pb-8">
@@ -136,6 +155,13 @@ function DetailPage({store, id, onClose, onMessage}) {
         </View>
 
         <Text style={body}>{source.description}</Text>
+        {entry.range ? (
+          <Text className={`font-inter text-sm ${entry.compat === 'no' ? 'text-bad' : 'text-ok'}`}>
+            {`Firmware ${entry.range.min ? `${Math.floor(entry.range.min / 100)}.${String(entry.range.min % 100).padStart(2, '0')}` : '?'} – ${entry.range.max ? `${Math.floor(entry.range.max / 100)}.${String(entry.range.max % 100).padStart(2, '0')}` : 'newer'}${entry.compat === 'no' ? ' · not stated to work on this console' : ''}`}
+          </Text>
+        ) : (
+          <Text style={small}>Firmware support not stated by the authors (untested on this console)</Text>
+        )}
 
         <Section title="FILE">
           {asset ? (
@@ -190,13 +216,14 @@ function DetailPage({store, id, onClose, onMessage}) {
 }
 
 // ---------------------------------------------------------------- Payloads
-function PayloadRow({item, total, onLoad, onToggle, onMove, onDelete}) {
+function PayloadRow({item, total, onLoad, onToggle, onMove, onDelete, onPin, onWatch, onRollback}) {
   return (
     <View className="px-5 py-3 gap-2 rounded-2xl border-2 border-edge bg-panel">
       <View className="flex-row items-center justify-between">
         <View className="flex-row items-center gap-3 flex-1">
           <Text className={`font-inter text-sm w-[72px] ${item.autoload ? 'text-ok' : 'text-muted'}`}>{item.autoload ? `Auto #${item.autoload}` : 'Manual'}</Text>
-          <Text className="font-inter text-lg text-white flex-1 truncate">{item.name}</Text>
+          <Text className="font-inter text-lg text-white flex-1 truncate">{`${item.pinned ? '* ' : ''}${item.name}`}</Text>
+          {item.watched ? <Text className="font-inter text-xs text-accent">keep running</Text> : null}
         </View>
         <Text style={small}>{`${item.version ? `${item.version} · ` : ''}${formatBytes(item.size)}`}</Text>
       </View>
@@ -207,7 +234,50 @@ function PayloadRow({item, total, onLoad, onToggle, onMove, onDelete}) {
         {item.autoload && item.autoload < total ? <Button label="Later" onPress={() => onMove(item.name, 1)} /> : null}
         <Button label="Delete" onPress={() => onDelete(item.name)} />
       </View>
+      <View className="flex-row gap-3">
+        <Button label={item.pinned ? 'Unpin' : 'Pin to top'} onPress={() => onPin(item.name, !item.pinned)} />
+        <Button label={item.watched ? 'Keep running: on' : 'Keep running: off'} onPress={() => onWatch(item.name, !item.watched)} />
+        {item.hasOld ? <Button label="Roll back to previous" onPress={() => onRollback(item.name)} /> : null}
+      </View>
     </View>
+  );
+}
+
+const PROFILE_SLOTS = [['game', 'Game'], ['work', 'Work'], ['profile3', 'Profile 3']];
+
+function ProfilesBar({library, agent, onMessage, onChange}) {
+  const profiles = library.profiles();
+  const runProfile = (id, name) => {
+    onMessage(`Starting ${name}...`);
+    agent.boot(id).then(result => {
+      const bad = (result.results || []).filter(r => !r.ok).map(r => r.name);
+      onMessage(`${name}: ${result.loaded} loaded${bad.length ? `, failed: ${bad.join(', ')}` : ''}`);
+      onChange();
+    }).catch(err => onMessage(err.message));
+  };
+  const act = (fn, done) => { try { fn(); onChange(); onMessage(done); } catch (err) { onMessage(err.message); } };
+  return (
+    <Section title="BOOT PROFILES">
+      <View className="flex-row gap-3 flex-wrap">
+        <PrimaryButton label="Load autoload list now" onPress={() => runProfile('autoload', 'Autoload list')} />
+        {profiles.map(profile => (
+          <Button key={profile.id} label={`Load ${profile.name} (${profile.payloads.length})`} onPress={() => runProfile(profile.id, profile.name)} />
+        ))}
+      </View>
+      {profiles.length ? (
+        <View className="flex-row gap-3 flex-wrap">
+          {profiles.map(profile => (
+            <Button key={profile.id} label={`Boot with ${profile.name}`}
+              onPress={() => act(() => library.applyProfile(profile.id), `${profile.name} is now the autoload list (the old one is in autoload.txt.bak)`)} />
+          ))}
+        </View>
+      ) : null}
+      <View className="flex-row gap-3 flex-wrap">
+        {PROFILE_SLOTS.map(([id, name]) => (
+          <Button key={id} label={`Save autoload as ${name}`} onPress={() => act(() => library.saveProfile(id, name), `Saved the autoload list as ${name}`)} />
+        ))}
+      </View>
+    </Section>
   );
 }
 
@@ -253,8 +323,12 @@ function PayloadsPage({store, library, agent, onMessage}) {
       ) : null}
       <ScrollView className="flex-1">
         <View className="gap-3 pb-6">
+          <ProfilesBar library={library} agent={agent} onMessage={onMessage} onChange={() => bump(v => v + 1)} />
           {items.map(item => (
             <PayloadRow key={item.name} item={item} total={total} onLoad={load}
+              onPin={(name, on) => act(() => library.setPinned(name, on), on ? `${name} pinned` : `${name} unpinned`)}
+              onWatch={(name, on) => act(() => library.setWatched(name, on), on ? `J13PS Agent will reload ${name} if it stops` : `${name}: not watched`)}
+              onRollback={name => act(() => library.rollback(name), `${name} is back to the previous version`)}
               onToggle={(name, on) => act(() => library.setAutoload(name, on), on ? `${name} loads at boot` : `${name} removed from autoload`)}
               onMove={(name, step) => act(() => library.move(name, step))}
               onDelete={name => setConfirm(name)} />
@@ -327,6 +401,8 @@ function SettingsPage({store, log, agent, onMessage}) {
             <Text key={feed.id} style={body}>{`${feed.name}: ${feed.error ? `error (${feed.error})` : `${feed.count} payloads`} · ${ago(feed.fetchedAt)}`}</Text>
           ))}
           <View className="flex-row gap-3">
+            <Button label={store.showIncompatible() ? 'Other firmwares: shown' : 'Other firmwares: hidden'}
+              onPress={() => run(() => { store.setShowIncompatible(!store.showIncompatible()); return store.showIncompatible() ? 'Showing every project' : 'Hiding projects not for this firmware'; })} />
             <Button label={store.feedsOn() ? 'Catalogues: on' : 'Catalogues: off'} onPress={() => run(() => { store.setFeedsOn(!store.feedsOn()); return store.feedsOn() ? 'Catalogues on' : 'Catalogues off'; })} />
           </View>
         </Section>
@@ -342,6 +418,16 @@ function SettingsPage({store, log, agent, onMessage}) {
               onMessage('Restarting J13PS Agent...');
               agent.restart().then(info => { setAgentInfo(info); onMessage('J13PS Agent restarted with a new PIN'); }).catch(err => onMessage(err.message));
             }} />
+          </View>
+        </Section>
+        <Section title="J13 HUB WIDGETS (WELCOME HUB)">
+          <Text style={body}>{`${widgetList().length} widgets: ${widgetList().map(w => w.title).join(', ')}`}</Text>
+          <Text style={small}>{`Installs into ${WIDGETS_DIR}. They show on the Welcome Hub while Welcome Hub Bridge runs (Store > Welcome Hub Bridge), next to Welcome Hub Activator. Then Edit Widgets (R3) to place them.`}</Text>
+          <View className="flex-row gap-3">
+            <Button label="Install / update J13 widgets" onPress={() => run(() => {
+              const result = installWidgets(FileSystem, log.log);
+              return result.installed || result.updated ? `${result.installed} installed, ${result.updated} updated. Reload the Welcome Hub to see them.` : 'J13 widgets are up to date';
+            })} />
           </View>
         </Section>
         <Section title="PAYLOAD FOLDER">
@@ -427,7 +513,7 @@ function App() {
 
         <FocusScope focusKey="content" onBack={() => focus('tabs')}>
           <View className="flex-1">
-            {tab === 'store' ? <StorePage store={store} category={category} onOpen={setOpen} /> : null}
+            {tab === 'store' ? <StorePage store={store} category={category} onOpen={setOpen} onMessage={setMessage} /> : null}
             {tab === 'payloads' ? <PayloadsPage store={store} library={library} agent={agent} onMessage={setMessage} /> : null}
             {tab === 'downloads' ? <DownloadsPage store={store} /> : null}
             {tab === 'settings' ? <SettingsPage store={store} log={log} agent={agent} onMessage={setMessage} /> : null}

@@ -32,7 +32,9 @@ contains "second start reports already running" "$AGAIN" "already running"
 L=http://127.0.0.1:8891
 IP=$(hostname -I 2>/dev/null | awk '{print $1}'); [ -n "$IP" ] || IP=$(ipconfig getifaddr en0)
 R=http://$IP:8891
+mkdir -p /tmp/agentroot/j13ps-hb; printf '{"firmware":"13.60"}' > /tmp/agentroot/j13ps-hb/device.json
 contains "local info is trusted" "$(curl -s $L/api/info)" '"paired":true'
+contains "info carries the firmware" "$(curl -s $L/api/info)" '"firmware":"13.60"'
 contains "remote info is not paired" "$(curl -s $R/api/info)" '"paired":false'
 printf 'ELFDATA-1234' > /tmp/p.elf
 check "remote upload without token" "$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data-binary @/tmp/p.elf "$R/api/payloads?name=test.elf")" 401
@@ -60,6 +62,81 @@ check "missing payload" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POS
 contains "delete" "$(curl -s -H "$H" -X DELETE "$R/api/payloads?name=test.elf")" '"ok":true'
 check "unknown token refused" "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer 0123456789abcdef0123456789abcdef' $R/api/payloads)" 401
 check "remote cannot quit" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST $R/api/quit)" 403
+
+# ---- running payloads and Stop (payloads only)
+cp "$(command -v sleep)" /tmp/sleepy.elf; cp "$(command -v sleep)" /tmp/elfldr.elf; cp "$(command -v sleep)" /tmp/notpayload
+printf 'x' > /tmp/agentroot/ps5_autoloader/sleepy.elf; printf 'x' > /tmp/agentroot/ps5_autoloader/elfldr.elf
+/tmp/sleepy.elf 60 & SP=$!; /tmp/elfldr.elf 60 & EP=$!; /tmp/notpayload 60 & NP=$!
+sleep 0.3
+RUN=$(curl -s -H "$H" $R/api/running)
+contains "running lists the payload" "$RUN" "\"pid\":$SP"
+case "$RUN" in *"\"pid\":$EP"*) echo "FAIL elfldr must not be listed"; fail=1;; *) echo "ok   elfldr is not listed";; esac
+case "$RUN" in *"\"pid\":$NP"*) echo "FAIL non-payload listed"; fail=1;; *) echo "ok   other processes are not listed";; esac
+check "stop refuses elfldr" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST "$R/api/stop?pid=$EP")" 403
+check "stop refuses a non-payload" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST "$R/api/stop?pid=$NP")" 403
+check "stop refuses the agent itself" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST "$R/api/stop?pid=$(pgrep -f /tmp/j13ps-agent | head -1)")" 403
+contains "stop a payload" "$(curl -s -H "$H" -X POST "$R/api/stop?pid=$SP")" '"ok":true'
+sleep 0.3
+kill -0 $SP 2>/dev/null && { echo "FAIL payload still running"; fail=1; } || echo "ok   payload process ended"
+kill -0 $EP 2>/dev/null && echo "ok   elfldr still running" || { echo "FAIL elfldr was killed"; fail=1; }
+kill $EP $NP 2>/dev/null
+
+# ---- homebrew shelf
+mkdir -p /tmp/agentroot/homebrew/PPSA97510/sce_sys /tmp/agentroot/homebrew/junk
+printf '{"titleId": "PPSA97510", "localizedParameters": {"en-US": {"titleName": "PSXS5"}}}' > /tmp/agentroot/homebrew/PPSA97510/sce_sys/param.json
+SHELF=$(curl -s -H "$H" $R/api/homebrew)
+contains "homebrew shelf" "$SHELF" '"titleId":"PPSA97510","name":"PSXS5"'
+
+# ---- boot profiles
+printf 'ELF2' > /tmp/p2.elf; curl -s -H "$H" -X PUT --data-binary @/tmp/p2.elf "$R/api/payloads?name=two.elf" > /dev/null
+contains "profile save" "$(curl -s -H "$H" -X PUT --data-binary $'# Choi game\n!100\ntwo.elf\n!100\nmissing.elf\n' "$R/api/profile?id=game")" '"ok":true'
+contains "profile list" "$(curl -s -H "$H" $R/api/profiles)" '"id":"game","name":"Choi game","payloads":2'
+: > /tmp/loaded.bin
+BOOT=$(curl -s -H "$H" -X POST "$R/api/boot?profile=game")
+contains "boot loads in order" "$BOOT" '"loaded":1,"failed":1'
+sleep 0.3
+check "boot reached the ELF loader" "$(cat /tmp/loaded.bin)" 'ELF2|'
+check "bad profile id" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST "$R/api/boot?profile=../x")" 400
+printf '!100\ntwo.elf\n' > /tmp/agentroot/ps5_autoloader/autoload.txt
+contains "run autoload.txt now" "$(curl -s -H "$H" -X POST "$R/api/boot?profile=autoload")" '"loaded":1,"failed":0'
+contains "profile delete" "$(curl -s -H "$H" -X DELETE "$R/api/profile?id=game")" '"ok":true'
+
+
+# ---- rollback to the previous version
+printf 'V1' > /tmp/v1.elf; printf 'V2' > /tmp/v2.elf
+curl -s -H "$H" -X PUT --data-binary @/tmp/v1.elf "$R/api/payloads?name=roll.elf" > /dev/null
+curl -s -H "$H" -X PUT --data-binary @/tmp/v2.elf "$R/api/payloads?name=roll.elf" > /dev/null
+contains "update keeps .old" "$(curl -s -H "$H" $R/api/payloads)" '"name":"roll.elf","size":2,'
+contains "list shows hasOld" "$(curl -s -H "$H" $R/api/payloads | grep -o '"name":"roll.elf"[^}]*')" '"hasOld":true'
+contains "rollback" "$(curl -s -H "$H" -X POST "$R/api/rollback?name=roll.elf")" '"ok":true'
+check "rolled back to V1" "$(cat /tmp/agentroot/ps5_autoloader/roll.elf)" V1
+check "newer kept as .old" "$(cat /tmp/agentroot/ps5_autoloader/roll.elf.old)" V2
+check "rollback without .old" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST "$R/api/rollback?name=two.elf")" 404
+
+# ---- apply a profile to autoload.txt
+curl -s -H "$H" -X PUT --data-binary $'# Lam viec\n!500\nroll.elf\n' "$R/api/profile?id=work" > /dev/null
+printf 'OLDAUTO\n' > /tmp/agentroot/ps5_autoloader/autoload.txt
+contains "apply profile" "$(curl -s -H "$H" -X POST "$R/api/apply?profile=work")" '"ok":true'
+check "autoload is the profile" "$(cat /tmp/agentroot/ps5_autoloader/autoload.txt | tr '\n' '|')" '# Lam viec|!500|roll.elf|'
+check "old autoload kept as .bak" "$(cat /tmp/agentroot/ps5_autoloader/autoload.txt.bak)" OLDAUTO
+
+# ---- keep running: reload a watched payload that stopped, not one the user stopped
+printf 'x' > /tmp/agentroot/ps5_autoloader/sleepy.elf
+curl -s -H "$H" -X PUT --data-binary $'sleepy.elf\n' $R/api/watch > /dev/null
+/tmp/sleepy.elf 60 & SP=$!
+sleep 2.5; : > /tmp/loaded.bin
+kill -9 $SP; sleep 3
+contains "watchdog reloaded the payload" "$(cat /tmp/loaded.bin)" 'x|'
+contains "watch event logged" "$(curl -s -H "$H" $R/api/watch-events)" 'stopped sleepy.elf, reloaded'
+/tmp/sleepy.elf 60 & SP=$!
+sleep 2.5; : > /tmp/loaded.bin
+curl -s -H "$H" -X POST "$R/api/stop?pid=$SP" > /dev/null; sleep 3
+check "no reload after a user stop" "$(cat /tmp/loaded.bin)" ''
+curl -s -H "$H" -X PUT --data-binary '' $R/api/watch > /dev/null
+# ---- PIN for console widgets only, updates passthrough
+contains "local PIN" "$(curl -s $L/api/pin)" "\"pin\":\"$PIN\""
+check "remote PIN refused" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" $R/api/pin)" 403
+check "updates default" "$(curl -s -H "$H" $R/api/updates)" '{}'
 for i in 1 2 3 4 5; do curl -s -o /dev/null -X POST -d '{"pin":"1"}' $R/api/pair; done
 check "pairing locks after 5 wrong PINs" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d "{\"pin\":\"$PIN\"}" $R/api/pair)" 429
 contains "local quit" "$(curl -s -X POST $L/api/quit)" '"ok":true'

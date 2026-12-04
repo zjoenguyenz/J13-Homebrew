@@ -1,0 +1,13 @@
+{
+  "id": "j13.payloads",
+  "title": "J13 Payloads",
+  "description": "Your payloads: load or stop them, and see which ones load at boot. Needs J13PS Agent.",
+  "iconId": "game_list",
+  "size": 2,
+  "settings": [
+    { "id": "order", "title": "Order", "type": "choice",
+      "options": [ { "value": "autoload", "label": "Autoload first" }, { "value": "name", "label": "Name" }, { "value": "running", "label": "Running first" } ],
+      "default": "autoload" },
+    { "id": "confirmStop", "title": "Ask before stopping", "type": "toggle", "default": true }
+  ]
+}

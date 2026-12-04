@@ -5,6 +5,7 @@ struct PS5View: View {
     @Environment(AppModel.self) private var model
     @State private var pin = ""
     @State private var working = false
+    @State private var nightly = NightlyCheck.enabled
 
     var body: some View {
         @Bindable var model = model
@@ -51,6 +52,17 @@ struct PS5View: View {
 
                 if !model.connectionMessage.isEmpty {
                     Section { Text(model.connectionMessage).font(.callout) }
+                }
+
+                Section {
+                    Toggle("Check for updates every night", isOn: $nightly)
+                        .onChange(of: nightly) { _, on in
+                            NightlyCheck.enabled = on
+                            NightlyCheck.schedule()
+                            if on { Task { _ = await NightlyCheck.requestPermission() } }
+                        }
+                } footer: {
+                    Text("iOS wakes J13 in the background, usually overnight, and sends a notification when payloads have new versions.")
                 }
 
                 Section("About") {

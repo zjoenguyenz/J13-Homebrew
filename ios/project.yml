@@ -37,6 +37,8 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UIBackgroundModes: [fetch]
+        BGTaskSchedulerPermittedIdentifiers: [com.zjoenguyenz.j13ps.refresh]
         NSLocalNetworkUsageDescription: J13PS connects to J13PS Agent on your PS5 over your home network to manage payloads.
         # The only plain-HTTP target is J13PS Agent on the PS5 (a LAN IP address).
         NSAppTransportSecurity:

@@ -64,9 +64,27 @@ export function createAgentClient({http, Packages, FileSystem, log = () => {}}) 
     return ensure();
   }
 
+  /** Runs a boot profile ('autoload' = autoload.txt now): {results, loaded, failed}. */
+  async function boot(profileId) {
+    await ensure();
+    const response = await http.request(`${AGENT_URL}/api/boot?profile=${encodeURIComponent(profileId)}`,
+      {method: 'POST', body: '', maxBytes: 1024 * 1024, followRedirects: false});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data?.error || `Agent: HTTP ${response.status}`);
+    return data;
+  }
+
+  async function stop(pid) {
+    return call(`/api/stop?pid=${pid}`, {method: 'POST', body: ''});
+  }
+
+  async function running() {
+    try { return (await call('/api/running'))?.items || []; } catch { return null; }
+  }
+
   function pin() {
     try { return String(FileSystem.readFile(PIN_PATH) || '').trim(); } catch { return ''; }
   }
 
-  return {info, ensure, restart, load, pin, lastInfo: () => lastInfo};
+  return {info, ensure, restart, load, boot, stop, running, pin, lastInfo: () => lastInfo};
 }

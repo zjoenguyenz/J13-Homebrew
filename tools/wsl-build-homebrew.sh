@@ -24,7 +24,9 @@ fi
 if [ ! -d $FW/.deps ] && [ -d $W/ps5-react/.deps ]; then cp -r $W/ps5-react/.deps $FW/.deps; fi
 
 rm -rf $APP && cp -r $SRC/j13ps-homebrew $APP
-rm -rf $APP/test $APP/tools $APP/package.json $APP/ios
+(cd $SRC/j13ps-homebrew && node tools/embed-widgets.mjs)
+cp $SRC/j13ps-homebrew/state/widgets-bundle.js $APP/state/
+rm -rf $APP/test $APP/tools $APP/package.json $APP/ios $APP/widgets
 mkdir -p $APP/assets
 cp -r $SRC/j13ps-branch-claude/assets/Inter-Regular.ttf $SRC/j13ps-branch-claude/assets/sounds $APP/assets/
 

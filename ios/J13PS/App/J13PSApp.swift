@@ -12,6 +12,9 @@ struct J13PSApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
         }
+        .backgroundTask(.appRefresh(NightlyCheck.taskId)) { [model] in
+            await model.backgroundCheck()
+        }
     }
 }
 
@@ -35,6 +38,8 @@ struct RootView: View {
         }
         .overlay(alignment: .bottom) { ToastView() }
         .task {
+            NightlyCheck.schedule()
+            if NightlyCheck.enabled { _ = await NightlyCheck.requestPermission() }
             if !model.host.isEmpty { await model.connect() }
             if model.items.isEmpty || (model.lastRefresh.map { Date().timeIntervalSince($0) > 6 * 3600 } ?? true) {
                 await model.refreshCatalogue()

@@ -11,6 +11,8 @@ struct CatalogueSource: Codable, Sendable, Hashable {
     var description: String?
     var asset: String?
     var prerelease: Bool?
+    var fwMin: Int?
+    var fwMax: Int?
 }
 
 struct CatalogueFeed: Codable, Sendable, Hashable {
@@ -52,10 +54,75 @@ struct CatalogueItem: Codable, Sendable, Identifiable, Hashable {
     var otherFiles: [ReleaseFile]
     var origin: String          // "GitHub" or the feed's name
     var error: String?
+    var fwMin: Int? = nil       // firmware range the authors state, as 1360 for 13.60
+    var fwMax: Int? = nil
+
+    enum Compatibility { case yes, no, unknown }
+
+    func compatibility(with console: Int?) -> Compatibility {
+        guard let console, fwMin != nil || fwMax != nil else { return .unknown }
+        if let fwMin, console < fwMin { return .no }
+        if let fwMax, console > fwMax { return .no }
+        return .yes
+    }
+
+    var firmwareText: String? {
+        guard fwMin != nil || fwMax != nil else { return nil }
+        return "\(Firmware.text(fwMin) ?? "?") – \(Firmware.text(fwMax) ?? "newer")"
+    }
 
     /// The phone can install payloads (sent to the PS5 through the agent). Packages,
     /// app folders and archives are set up by the J13PS app on the PS5.
     var phoneInstallable: Bool { file.map { FileRules.isPayload($0.name) } ?? false }
+}
+
+enum Firmware {
+    /// "13.60" -> 1360; also "13.6", "13600007", "FW 13.60".
+    static func number(_ value: Any?) -> Int? {
+        guard let value else { return nil }
+        let text: String = String(describing: value).trimmingCharacters(in: .whitespaces)
+        if text.range(of: #"^\d{7,8}$"#, options: .regularExpression) != nil, let whole = Int(text) {
+            let major: Int = whole / 1_000_000
+            let minor: Int = (whole / 10_000) % 100
+            return major * 100 + minor
+        }
+        guard let match = text.range(of: #"\d{1,2}\.\d{1,2}"#, options: .regularExpression) else { return nil }
+        let parts: [String] = text[match].split(separator: ".").map { String($0) }
+        guard parts.count == 2, let major = Int(parts[0]) else { return nil }
+        var minorText: String = parts[1]
+        if minorText.count == 1 { minorText += "0" }
+        let minor: Int = Int(minorText) ?? 0
+        return major * 100 + minor
+    }
+
+    static func text(_ number: Int?) -> String? {
+        guard let number else { return nil }
+        return String(format: "%d.%02d", number / 100, number % 100)
+    }
+
+    private static func first(_ raw: [String: Any], _ keys: [String]) -> Any? {
+        for key in keys { if let value = raw[key] { return value } }
+        return nil
+    }
+
+    /// (min, max) from a feed entry's usual field spellings.
+    static func range(in raw: [String: Any]) -> (Int?, Int?) {
+        var low: Int? = number(first(raw, ["fw_min", "min_fw", "minFw", "fwMin", "firmware_min", "minFirmware"]))
+        var high: Int? = number(first(raw, ["fw_max", "max_fw", "maxFw", "fwMax", "firmware_max", "maxFirmware"]))
+        if low == nil, high == nil, let range = first(raw, ["fw", "firmware", "fw_range", "fwRange", "firmwares", "supported_fw"]) {
+            if let list = range as? [Any] {
+                let values: [Int] = list.compactMap { number($0) }
+                low = values.min()
+                high = values.max()
+            } else {
+                let text: String = String(describing: range)
+                let parts: [String] = text.components(separatedBy: "-").map { $0.trimmingCharacters(in: .whitespaces) }
+                low = number(parts.first)
+                if parts.count > 1 { high = number(parts[1]) } else if !text.hasSuffix("+") { high = low }
+            }
+        }
+        return (low, high)
+    }
 }
 
 enum FileRules {
@@ -167,10 +234,14 @@ actor CatalogueFetcher {
             guard !seen.contains(id) else { return nil }
             seen.insert(id)
             let description = pick(raw, ["description", "desc", "summary"]) ?? ""
-            return CatalogueItem(id: id, name: name, category: Self.category(pick(raw, ["category", "type", "group"]) ?? "\(name) \(description)"),
+            let firmware = Firmware.range(in: raw)
+            var item = CatalogueItem(id: id, name: name, category: Self.category(pick(raw, ["category", "type", "group"]) ?? "\(name) \(description)"),
                                  summary: description, repo: repo, version: pick(raw, ["version", "tag", "tag_name", "release"]) ?? "latest",
                                  publishedAt: pick(raw, ["updated", "last_updated", "lastUpdated", "date"]) ?? "", notes: description,
                                  file: ReleaseFile(name: fileName, size: nil, url: url), otherFiles: [], origin: feed.name, error: nil)
+            item.fwMin = firmware.0
+            item.fwMax = firmware.1
+            return item
         }
     }
 
@@ -178,6 +249,8 @@ actor CatalogueFetcher {
     func releaseItem(_ source: CatalogueSource) async -> CatalogueItem {
         var item = CatalogueItem(id: source.id, name: source.name, category: source.category, summary: source.description ?? "",
                                  repo: source.repo, version: "", publishedAt: "", notes: "", file: nil, otherFiles: [], origin: "GitHub", error: nil)
+        item.fwMin = source.fwMin
+        item.fwMax = source.fwMax
         guard let repo = source.repo else { return item }
         do {
             let data = try await get("https://api.github.com/repos/\(repo)/releases?per_page=5", github: true)

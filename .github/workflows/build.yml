@@ -16,12 +16,22 @@ jobs:
         run: node test/run-tests.mjs
       - name: Agent builds warning-free and passes its HTTP test
         run: |
-          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -DAGENT_ROOT='"/tmp/agentroot"' -DLOADER_PORT=19021 -o /tmp/j13ps-agent native/agent/j13ps-agent.c
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -DAGENT_ROOT='"/tmp/agentroot"' -DLOADER_PORT=19021 -DWATCH_SECONDS=1 -o /tmp/j13ps-agent native/agent/j13ps-agent.c
           bash native/agent/test-agent.sh
-      - name: iOS catalogue list matches the PS5 list
+      - name: iOS catalogue list and widget bundle match their sources
         run: |
           node tools/export-sources.mjs
-          git diff --exit-code ios/J13PS/Resources/catalogue-sources.json
+          node tools/embed-widgets.mjs
+          git diff --exit-code ios/J13PS/Resources/catalogue-sources.json state/widgets-bundle.js
+      - name: J13 Hub widgets (syntax, lunar calendar, render at every size)
+        run: |
+          for f in widgets/*/widget.js; do node --check "$f"; done
+          npm install --no-save --no-audit --no-fund react@19 react-dom@19
+          node test/widgets-test.mjs
+      - name: PS5 screens render (mock framework)
+        run: |
+          curl -fsSL https://bun.sh/install | bash
+          ~/.bun/bin/bun test/smoke.jsx
 
   ios:
     runs-on: macos-26
