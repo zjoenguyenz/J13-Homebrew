@@ -15,6 +15,7 @@ struct PS5View: View {
         NavigationStack {
             Form {
                 Section {
+                    connectionStatus
                     TextField("PS5 IP address, e.g. 192.168.1.50", text: $model.host)
                         .keyboardType(.numbersAndPunctuation)
                         .textInputAutocapitalization(.never)
@@ -31,7 +32,9 @@ struct PS5View: View {
                 } header: {
                     Text("PS5")
                 } footer: {
-                    Text("Start J13PS Agent first: J13PS on the PS5 > Settings > Start agent, or let J13 boot start it. The iPhone must be on the same Wi-Fi.")
+                    if model.info == nil {
+                        Text("Start J13PS Agent first: J13PS on the PS5 > Settings > Start agent, or let J13 boot start it. The iPhone must be on the same Wi-Fi.")
+                    }
                 }
 
                 if let info = model.info {
@@ -96,6 +99,21 @@ struct PS5View: View {
             }
             .overlay { if working { ProgressView() } }
         }
+    }
+
+    /// One line that says at a glance whether the phone is talking to the PS5.
+    private var connectionStatus: some View {
+        let (text, color): (String, Color) = {
+            guard let info = model.info else { return ("Not connected", .secondary) }
+            return info.paired ? ("Connected · J13PS Agent \(info.version)", Theme.ok) : ("Connected · not paired yet", Theme.warn)
+        }()
+        return HStack(spacing: 8) {
+            Circle().fill(color).frame(width: 10, height: 10)
+            Text(text).font(.headline).foregroundStyle(color)
+            Spacer()
+            if working { ProgressView() }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func pairNow() {
