@@ -271,10 +271,30 @@ final class AppModel {
         var known = versions
         if known.isEmpty, let data = UserDefaults.standard.data(forKey: "lastVersions"),
            let saved = try? JSONDecoder().decode([String: PayloadVersion].self, from: data) { known = saved }
-        return known[name]?.version == item.version ? .installed : .update
+        // J13's own record first, else the version Payload Manager wrote in the folder's meta.json.
+        let have = known[name]?.version ?? files.first { $0.name == name }?.version ?? ""
+        return Self.sameVersion(have, item.version) ? .installed : .update
     }
 
-    var updates: [CatalogueItem] { items.filter { status(of: $0) == .update && $0.compatibility(with: consoleFirmware) != .no } }
+    /// "v0.28" == "0.28", case-insensitive.
+    static func sameVersion(_ a: String, _ b: String) -> Bool {
+        func norm(_ s: String) -> String {
+            var t = s.trimmingCharacters(in: .whitespaces).lowercased()
+            if t.hasPrefix("v") { t.removeFirst() }
+            return t
+        }
+        return !a.isEmpty && norm(a) == norm(b)
+    }
+
+    /// A payload Payload Manager installed from its repository: J13 does not put a second copy next to it.
+    func managedByPayloadManager(_ item: CatalogueItem) -> Bool {
+        guard let file = item.file else { return false }
+        return files.contains { $0.fileName == file.name && $0.kind == "repo" }
+    }
+
+    var updates: [CatalogueItem] {
+        items.filter { status(of: $0) == .update && $0.compatibility(with: consoleFirmware) != .no && !managedByPayloadManager($0) }
+    }
 
     func updateAll() async {
         let list = updates
@@ -327,6 +347,7 @@ final class AppModel {
     func install(_ item: CatalogueItem, loadAfter: Bool) async {
         guard let file = item.file, item.phoneInstallable else { toast = "Install this one from the J13PS app on the PS5"; return }
         guard isPaired else { toast = "Pair with the PS5 first"; return }
+        if managedByPayloadManager(item) { toast = "\(item.name) is managed by Payload Manager: update it there"; return }
         busy.insert(item.id); defer { busy.remove(item.id) }
         do {
             toast = "Downloading \(file.name)..."

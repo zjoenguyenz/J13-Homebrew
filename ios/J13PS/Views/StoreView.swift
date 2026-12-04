@@ -158,7 +158,11 @@ struct ItemDetailView: View {
             if let file = item.file {
                 Section("File") {
                     LabeledContent(file.name, value: file.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? FileRules.kind(file.name))
-                    if item.phoneInstallable {
+                    if model.managedByPayloadManager(item) {
+                        Text(status == .installed ? "Installed by Payload Manager (same version)." :
+                             "Installed by Payload Manager. Update it in Payload Manager on the PS5, so there is only one copy.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if item.phoneInstallable {
                         Button(status == .update ? "Update on PS5" : status == .installed ? "Reinstall on PS5" : "Install on PS5") {
                             Task { await model.install(item, loadAfter: false) }
                         }
