@@ -1,0 +1,71 @@
+// J13PS for iPhone — connect to the PS5 and pair with J13PS Agent.
+import SwiftUI
+
+struct PS5View: View {
+    @Environment(AppModel.self) private var model
+    @State private var pin = ""
+    @State private var working = false
+
+    var body: some View {
+        @Bindable var model = model
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("PS5 IP address, e.g. 192.168.1.50", text: $model.host)
+                        .keyboardType(.numbersAndPunctuation)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    HStack {
+                        Button("Connect") { run { await model.connect() } }
+                        Spacer()
+                        Button("Find PS5") { run { await model.scan() } }
+                    }
+                    .disabled(working)
+                } header: {
+                    Text("PS5")
+                } footer: {
+                    Text("Start J13PS Agent first: J13PS on the PS5 > Settings > Start agent. The iPhone must be on the same Wi-Fi.")
+                }
+
+                if let info = model.info {
+                    Section("J13PS Agent") {
+                        LabeledContent("Address", value: "\(info.address):\(info.port)")
+                        LabeledContent("Version", value: info.version)
+                        LabeledContent("Payload folder", value: info.dir)
+                        LabeledContent("Paired", value: info.paired ? "Yes" : "No")
+                    }
+                    if !info.paired {
+                        Section {
+                            TextField("6-digit PIN", text: $pin).keyboardType(.numberPad)
+                            Button("Pair") { run { await model.pair(pin: pin); pin = "" } }
+                                .disabled(pin.filter(\.isNumber).count != 6 || working)
+                        } header: {
+                            Text("Pair this iPhone")
+                        } footer: {
+                            Text("The PIN is shown on the PS5 in J13PS > Settings > Phone app. It changes every time the agent starts; pairing is kept.")
+                        }
+                    } else {
+                        Section { Button("Unpair this iPhone", role: .destructive) { model.unpair() } }
+                    }
+                }
+
+                if !model.connectionMessage.isEmpty {
+                    Section { Text(model.connectionMessage).font(.callout) }
+                }
+
+                Section("About") {
+                    LabeledContent("Catalogue", value: model.lastRefresh.map { $0.formatted(.relative(presentation: .named)) } ?? "not loaded")
+                    Text("Payloads come from each project's own GitHub releases and the community payload catalogues.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("PS5")
+            .overlay { if working { ProgressView() } }
+        }
+    }
+
+    private func run(_ action: @escaping @MainActor () async -> Void) {
+        working = true
+        Task { await action(); working = false }
+    }
+}

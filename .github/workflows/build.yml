@@ -1,0 +1,50 @@
+# J13PS: tests for the PS5 app logic and the agent, and an unsigned iOS build (IPA artifact).
+name: build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  ps5-logic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - name: Store logic tests
+        run: node test/run-tests.mjs
+      - name: Agent builds warning-free and passes its HTTP test
+        run: |
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -DAGENT_ROOT='"/tmp/agentroot"' -DLOADER_PORT=19021 -o /tmp/j13ps-agent native/agent/j13ps-agent.c
+          bash native/agent/test-agent.sh
+      - name: iOS catalogue list matches the PS5 list
+        run: |
+          node tools/export-sources.mjs
+          git diff --exit-code ios/J13PS/Resources/catalogue-sources.json
+
+  ios:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode 26.6
+        run: sudo xcode-select -s /Applications/Xcode_26.6.app && xcodebuild -version && swift --version
+      - name: Generate project
+        run: brew install xcodegen && cd ios && xcodegen generate
+      - name: Build (unsigned)
+        run: |
+          cd ios && mkdir -p build
+          xcodebuild -project J13PS.xcodeproj -scheme J13PS -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -archivePath build/J13PS.xcarchive archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" | tee build/xcodebuild.log | tail -40
+          test "${PIPESTATUS[0]}" -eq 0
+      - name: Package IPA
+        run: |
+          cd ios/build
+          mkdir -p Payload && cp -R J13PS.xcarchive/Products/Applications/J13PS.app Payload/
+          zip -qry J13PS-unsigned.ipa Payload
+          ls -la J13PS-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: J13PS-ios
+          path: ios/build/J13PS-unsigned.ipa

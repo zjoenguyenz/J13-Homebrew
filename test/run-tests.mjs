@@ -1,0 +1,386 @@
+// Node tests for the store logic, with fake console modules.
+// Run: node test/run-tests.mjs
+import assert from 'node:assert/strict';
+import {rankAssets, pickAsset, pickRelease, kindOf, safeFileName, ago} from '../state/assets.js';
+import {mergeSources, BUILTIN_SOURCES, parseSourcesText, iconOf} from '../state/sources.js';
+import {trimRelease} from '../state/github.js';
+import {createStore} from '../state/store.js';
+import {parseFeed, repoOf, normalizeCategory} from '../state/feeds.js';
+import {parseAutoload, serializeAutoload, autoloadOrder, addToAutoload, removeFromAutoload, moveInAutoload} from '../state/autoload.js';
+import {createLibrary, validPayloadName} from '../state/library.js';
+
+let passed = 0;
+async function test(name, fn) {
+  try { await fn(); passed++; console.log('ok  ', name); }
+  catch (error) { console.log('FAIL', name); console.log(error); process.exitCode = 1; }
+}
+
+// ---------------- fakes ----------------
+function fakeFs() {
+  const files = new Map(); // path -> text
+  const dirs = new Set(['/', '/data', '/mnt', '/mnt/usb0']);
+  const parent = p => p.slice(0, p.lastIndexOf('/')) || '/';
+  const api = {
+    dataDir: '/download0', files, dirs,
+    exists: p => files.has(p) || dirs.has(p),
+    stat: p => files.has(p) ? {isFile: true, isDirectory: false, size: files.get(p).length} : dirs.has(p) ? {isFile: false, isDirectory: true} : null,
+    readFile: p => { if (!files.has(p)) throw new Error(`fs.readFile ${p}: No such file`); return files.get(p); },
+    writeFile: (p, t) => { if (!dirs.has(parent(p))) throw new Error(`fs.writeFile ${p}: no dir`); files.set(p, String(t)); },
+    mkdir: (p, {recursive} = {}) => { const parts = p.split('/').filter(Boolean); let cur = ''; for (const part of parts) { cur += '/' + part; dirs.add(cur); } },
+    readDir: p => {
+      if (!dirs.has(p)) throw new Error(`fs.readDir ${p}: No such directory`);
+      const out = new Map();
+      for (const f of files.keys()) if (parent(f) === p) out.set(f.split('/').pop(), {name: f.split('/').pop(), isFile: true, isDirectory: false});
+      for (const d of dirs) if (d !== p && parent(d) === p) out.set(d.split('/').pop(), {name: d.split('/').pop(), isFile: false, isDirectory: true});
+      return [...out.values()];
+    },
+    rename: (a, b) => {
+      if (files.has(a)) { files.set(b, files.get(a)); files.delete(a); return; }
+      if (!dirs.has(a)) throw new Error(`fs.rename ${a}: No such file`);
+      for (const d of [...dirs]) if (d === a || d.startsWith(a + '/')) { dirs.delete(d); dirs.add(b + d.slice(a.length)); }
+      for (const f of [...files.keys()]) if (f.startsWith(a + '/')) { files.set(b + f.slice(a.length), files.get(f)); files.delete(f); }
+    },
+    removeTree: p => { files.delete(p); for (const d of [...dirs]) if (d === p || d.startsWith(p + '/')) dirs.delete(d); for (const f of [...files.keys()]) if (f.startsWith(p + '/')) files.delete(f); },
+    removeAsync: async p => api.removeTree(p),
+    chmod: () => {},
+    diskUsage: () => ({total: 800e9, free: api.free ?? 100e9}),
+  };
+  return api;
+}
+
+function task(result, snapshots = [], fail = null) {
+  return {
+    subscribe(fn) { for (const s of snapshots) fn(s); return () => {}; },
+    done: fail ? Promise.reject(fail) : Promise.resolve(result),
+    cancel() {},
+  };
+}
+
+function release(tag, assets, extra = {}) {
+  return {tag_name: tag, name: tag, published_at: '2026-11-30T10:00:00Z', prerelease: false, draft: false, body: 'notes',
+    assets: assets.map(([name, size]) => ({name, size, browser_download_url: `https://github.com/x/y/releases/download/${tag}/${name}`})), ...extra};
+}
+
+function fakeHttp(routes) {
+  const calls = [];
+  return {
+    calls,
+    async request(url, options = {}) {
+      calls.push({url, headers: options.headers || {}});
+      const route = routes(url, options.headers || {});
+      const body = route.body;
+      return {status: route.status ?? 200, ok: (route.status ?? 200) < 300, url, headers: route.headers || {},
+        text: async () => typeof body === 'string' ? body : JSON.stringify(body), json: async () => body};
+    },
+  };
+}
+
+function makeStore({fs = fakeFs(), routes, downloads, packages, archives} = {}) {
+  const http = fakeHttp(routes || (() => ({status: 404, body: {}})));
+  const installed = [];
+  const store = createStore({
+    FileSystem: fs, http,
+    Downloads: downloads || {enqueue: opts => { fs.writeFile(opts.destination, 'BYTES'); return task({}, [{state: 'downloading', written: 5, total: 5}]); }},
+    Packages: packages || {install: opts => { installed.push(opts.path); return task({}, [{status: 'playable'}]); }},
+    Archives: archives || {extract: () => task({artifacts: []})},
+    Power: {keepAwake() {}}, Notifications: {show() {}},
+    sleep: async () => {},
+  });
+  return {store, fs, http, installed};
+}
+
+const until = async (fn, tries = 50) => { for (let i = 0; i < tries; i++) { if (fn()) return; await new Promise(r => setTimeout(r, 1)); } throw new Error('timeout'); };
+
+// ---------------- assets ----------------
+await test('kindOf by extension', () => {
+  assert.equal(kindOf('a.pkg'), 'pkg'); assert.equal(kindOf('a.fpkg'), 'pkg');
+  assert.equal(kindOf('ftpsrv-ps5.elf'), 'payload'); assert.equal(kindOf('etaHEN.bin'), 'payload');
+  assert.equal(kindOf('app.ffpkg'), 'image'); assert.equal(kindOf('x.zip'), 'archive'); assert.equal(kindOf('x.tar.gz'), 'archive');
+  assert.equal(kindOf('readme.md'), 'other');
+});
+
+await test('pickAsset prefers the PS5 payload over PS4, PC builds and checksums', () => {
+  const assets = trimRelease(release('v1', [['ftpsrv-ps4.elf', 1], ['ftpsrv-ps5.elf', 1], ['ftpsrv.posix.elf', 1], ['ftpsrv-ps5.elf.sha256', 1], ['tool-windows.zip', 9]])).assets;
+  assert.equal(pickAsset(assets).name, 'ftpsrv-ps5.elf');
+});
+
+await test('pickAsset honours a source regex', () => {
+  const assets = trimRelease(release('v1', [['Server.zip', 1], ['ps5_suite_server.elf', 1]])).assets;
+  assert.equal(pickAsset(assets, {asset: 'server\\.elf$'}).name, 'ps5_suite_server.elf');
+  assert.equal(pickAsset(assets, {asset: '(('}).name, 'ps5_suite_server.elf'); // bad regex ignored
+});
+
+await test('PC builds of a tool are never picked', () => {
+  const assets = trimRelease(release('v1', [['PS5Upload-1.4-win-x64.zip', 9], ['PS5Upload-1.4-mac-arm64.dmg', 9], ['ps5upload-setup.exe', 9], ['ps5upload.elf', 1]])).assets;
+  assert.equal(pickAsset(assets).name, 'ps5upload.elf');
+  assert.equal(pickAsset(trimRelease(release('v1', [['ps5_suite_server.elf', 1], ['PS5-Suite.zip', 9]])).assets).name, 'ps5_suite_server.elf');
+});
+
+await test('no usable asset -> null', () => {
+  assert.equal(pickAsset(trimRelease(release('v1', [['notes.txt', 1], ['app.exe', 1]])).assets), null);
+});
+
+await test('pickRelease skips drafts and prereleases unless allowed', () => {
+  const list = [{tag: 'v3', draft: true}, {tag: 'v2', prerelease: true}, {tag: 'v1'}];
+  assert.equal(pickRelease(list).tag, 'v1');
+  assert.equal(pickRelease(list, {prerelease: true}).tag, 'v2');
+  assert.equal(pickRelease([{tag: 'b1', prerelease: true}]).tag, 'b1');
+});
+
+await test('safeFileName and ago', () => {
+  assert.equal(safeFileName('etaHEN (v2).bin'), 'etaHEN _v2_.bin');
+  assert.equal(safeFileName('../x'), 'x'.includes('.') ? 'x' : 'download.bin');
+  assert.equal(ago(1000, 1000 + 5 * 60000), '5 min ago');
+});
+
+// ---------------- sources ----------------
+await test('mergeSources: replace, hide, add, reject bad', () => {
+  const merged = mergeSources(BUILTIN_SOURCES, [
+    {id: 'ftpsrv', name: 'FTP!'}, {id: 'etahen', disabled: true},
+    {id: 'mine', name: 'Mine', repo: 'me/mine'}, {id: 'bad id!', name: 'x', repo: 'a/b'}, {id: 'norepo', name: 'x'},
+  ]);
+  assert.equal(merged.find(s => s.id === 'ftpsrv').name, 'FTP!');
+  assert.equal(merged.find(s => s.id === 'ftpsrv').repo, 'ps5-payload-dev/ftpsrv');
+  assert.ok(!merged.some(s => s.id === 'etahen'));
+  assert.equal(merged.find(s => s.id === 'mine').category, 'Tools');
+  assert.ok(!merged.some(s => s.id === 'norepo'));
+  assert.equal(merged.length, BUILTIN_SOURCES.length); // -1 hidden +1 added
+});
+
+await test('parseSourcesText accepts array or {sources}', () => {
+  assert.equal(parseSourcesText('[{"id":"a"}]').length, 1);
+  assert.equal(parseSourcesText('{"sources":[]}').length, 0);
+  assert.throws(() => parseSourcesText('{"x":1}'));
+});
+
+await test('built-in sources are well formed', () => {
+  const ids = new Set();
+  for (const s of BUILTIN_SOURCES) {
+    assert.match(s.id, /^[a-z0-9-]+$/); assert.ok(!ids.has(s.id)); ids.add(s.id);
+    assert.match(s.repo, /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/);
+    if (s.asset) new RegExp(s.asset);
+    assert.ok(iconOf(s).startsWith('https://'));
+  }
+});
+
+// ---------------- store: refresh ----------------
+const releasesFor = {
+  'ps5-payload-dev/ftpsrv': [release('v0.15', [['ftpsrv-ps4.elf', 10], ['ftpsrv-ps5.elf', 12]])],
+};
+function githubRoutes(map, etag = '"e1"') {
+  return (url, headers) => {
+    const repo = url.replace('https://api.github.com/repos/', '').split('/releases')[0];
+    if (!map[repo]) return {status: 404, body: {message: 'Not Found'}};
+    if (headers['If-None-Match'] === etag) return {status: 304, body: ''};
+    return {status: 200, headers: {etag}, body: map[repo]};
+  };
+}
+
+await test('refresh caches releases, then uses 304 on the next refresh', async () => {
+  const {store, http} = makeStore({routes: githubRoutes(releasesFor)});
+  await store.refresh({force: true});
+  const ftp = store.entry('ftpsrv');
+  assert.equal(ftp.status, 'new');
+  assert.equal(ftp.asset.name, 'ftpsrv-ps5.elf');
+  assert.equal(store.entry('etahen').status, 'error');
+  const before = http.calls.length;
+  await store.refresh({force: true});
+  const second = http.calls.slice(before).find(c => c.url.includes('ftpsrv'));
+  assert.equal(second.headers['If-None-Match'], '"e1"');
+  assert.equal(store.entry('ftpsrv').release.tag, 'v0.15');
+});
+
+await test('refresh stops on a rate limit and keeps the message', async () => {
+  const {store, http} = makeStore({routes: () => ({status: 403, body: {message: 'API rate limit exceeded for 1.2.3.4'}})});
+  const note = await store.refresh({force: true});
+  assert.match(note, /rate limit/);
+  assert.equal(http.calls.filter(c => c.url.includes('api.github.com')).length, 1);
+});
+
+await test('renamed repo: 301 is followed once', async () => {
+  const {store} = makeStore({routes: (url) => url.includes('/repos/itsPLK/ps5-payload-manager/')
+    ? {status: 301, headers: {location: 'https://api.github.com/repositories/42/releases?per_page=5'}, body: {}}
+    : url.includes('/repositories/42/') ? {status: 200, headers: {etag: '"x"'}, body: [release('v0.4.2', [['pldmgr.elf', 3]])]} : {status: 404, body: {}}});
+  await store.refresh({force: true});
+  assert.equal(store.entry('payload-manager').asset.name, 'pldmgr.elf');
+});
+
+// ---------------- store: jobs ----------------
+await test('payload job: download, move into payload dir, record install, keep .old on update', async () => {
+  const {store, fs} = makeStore({routes: githubRoutes(releasesFor)});
+  await store.refresh({force: true});
+  store.enqueue('ftpsrv');
+  await until(() => store.jobs()[0].state === 'done');
+  assert.equal(fs.files.get('/data/ps5_autoloader/ftpsrv-ps5.elf'), 'BYTES');
+  assert.equal(store.entry('ftpsrv').status, 'installed');
+  assert.ok(![...fs.dirs].some(d => d.startsWith('/data/j13ps-hb/downloads/ftpsrv-')));
+  // a newer release appears
+  releasesFor['ps5-payload-dev/ftpsrv'] = [release('v0.16', [['ftpsrv-ps5.elf', 12]])];
+  const {store: store2, fs: fs2} = makeStore({fs, routes: githubRoutes(releasesFor, '"e2"')});
+  await store2.refresh({force: true});
+  assert.equal(store2.entry('ftpsrv').status, 'update');
+  store2.enqueue('ftpsrv');
+  await until(() => store2.jobs()[0].state === 'done');
+  assert.ok(fs2.files.has('/data/ps5_autoloader/ftpsrv-ps5.elf.old'));
+  assert.equal(store2.entry('ftpsrv').status, 'installed');
+});
+
+await test('pkg job installs through Packages and cleans the download', async () => {
+  const {store, installed, fs} = makeStore({routes: githubRoutes({'barisyild/airpsx': [release('1.0', [['AirPSX.pkg', 50]])]})});
+  await store.refresh({force: true});
+  store.enqueue('airpsx');
+  await until(() => store.jobs()[0].state === 'done');
+  assert.equal(installed.length, 1);
+  assert.match(installed[0], /AirPSX\.pkg$/);
+  assert.ok(!fs.files.has(installed[0]));
+  assert.equal(store.jobs()[0].message, 'Installed');
+});
+
+await test('archive with an app folder goes to /data/homebrew', async () => {
+  const fs = fakeFs();
+  const {store} = makeStore({fs, routes: githubRoutes({'SynoPiia/PSXS5': [release('2.2.0', [['PSXS5-2.2.0.zip', 80]])]}),
+    archives: {extract: ({destination}) => { fs.mkdir(`${destination}/PPSA97510/sce_sys`); fs.writeFile(`${destination}/PPSA97510/eboot.bin`, 'E'); return task({artifacts: []}); }}});
+  await store.refresh({force: true});
+  store.enqueue('psxs5');
+  await until(() => ['done', 'failed'].includes(store.jobs()[0].state));
+  assert.equal(store.jobs()[0].state, 'done', store.jobs()[0].error);
+  assert.equal(fs.files.get('/data/homebrew/PPSA97510/eboot.bin'), 'E');
+});
+
+await test('archive with a pkg artifact installs it', async () => {
+  const fs = fakeFs();
+  const {store, installed} = makeStore({fs, routes: githubRoutes({'SynoPiia/PSXS5': [release('2.2.0', [['PSXS5.zip', 80]])]}),
+    archives: {extract: ({destination}) => { fs.mkdir(destination); fs.writeFile(`${destination}/x.pkg`, 'P'); return task({artifacts: [{path: `${destination}/x.pkg`}]}); }}});
+  await store.refresh({force: true});
+  store.enqueue('psxs5');
+  await until(() => store.jobs()[0].state === 'done');
+  assert.equal(installed.length, 1);
+});
+
+await test('not enough space fails before downloading', async () => {
+  const fs = fakeFs(); fs.free = 10;
+  let enqueued = 0;
+  const {store} = makeStore({fs, routes: githubRoutes(releasesFor), downloads: {enqueue: () => { enqueued++; return task({}); }}});
+  await store.refresh({force: true});
+  store.enqueue('ftpsrv');
+  await until(() => store.jobs()[0].state === 'failed');
+  assert.match(store.jobs()[0].error, /Not enough space/);
+  assert.equal(enqueued, 0);
+});
+
+await test('download failure marks the job failed; retry queues again; duplicates refused', async () => {
+  let n = 0;
+  const fs = fakeFs();
+  const {store} = makeStore({fs, routes: githubRoutes(releasesFor), downloads: {enqueue: (o) => { n++; if (n === 1) return task(null, [], new Error('provider denied the file')); fs.writeFile(o.destination, 'B'); return task({}); }}});
+  await store.refresh({force: true});
+  const job = store.enqueue('ftpsrv');
+  await until(() => store.jobs()[0].state === 'failed');
+  store.retry(job.id);
+  assert.throws(() => store.enqueue('ftpsrv'), /already in the queue/);
+  await until(() => store.jobs()[1].state === 'done');
+});
+
+await test('sources.json from USB is imported and merged', async () => {
+  const fs = fakeFs();
+  fs.writeFile('/mnt/usb0/j13ps-sources.json', JSON.stringify([{id: 'mine', name: 'Mine', repo: 'me/mine', category: 'Tool'}]));
+  const {store} = makeStore({fs});
+  const note = store.importSourcesFromUsb();
+  assert.match(note, /1 from sources.json/);
+  assert.ok(store.entries().some(e => e.source.id === 'mine'));
+  assert.ok(fs.files.has('/data/j13ps-hb/sources.json'));
+});
+
+await test('state survives a restart', async () => {
+  const fs = fakeFs();
+  const {store} = makeStore({fs, routes: githubRoutes(releasesFor)});
+  await store.refresh({force: true});
+  const {store: again} = makeStore({fs, routes: () => { throw new Error('no network'); }});
+  assert.equal(again.entry('ftpsrv').release.tag, store.entry('ftpsrv').release.tag);
+});
+
+// ---------------- feeds ----------------
+await test('parseFeed: bare array, mixed field names, skips entries without URL, unique ids', () => {
+  const items = parseFeed([
+    {name: 'elfldr', version: 'v0.28', url: 'https://github.com/ps5-payload-dev/elfldr/releases/download/v0.28/elfldr-ps5.elf', description: 'ELF loader', category: 'Kernel'},
+    {title: 'BFpilot', tag: 'v0.4.4', download_url: 'https://github.com/ItsBlurf/BFpilot/releases/download/v0.4.4/BFpilot.elf', source: 'https://github.com/ItsBlurf/BFpilot', filename: 'BFpilot.elf'},
+    {name: 'broken'},
+    {name: 'garlic', url: 'https://git.etawen.dev/earthonion/garlic/garlic.elf'},
+  ], 'f');
+  assert.equal(items.length, 3);
+  assert.equal(items[0].repo, 'ps5-payload-dev/elfldr'); assert.equal(items[0].filename, 'elfldr-ps5.elf'); assert.equal(items[0].category, 'Enabler');
+  assert.equal(items[1].name, 'BFpilot'); assert.equal(items[1].version, 'v0.4.4'); assert.equal(items[1].repo, 'ItsBlurf/BFpilot');
+  assert.equal(items[2].repo, null); assert.equal(items[2].id, 'garlic');
+  assert.equal(parseFeed({payloads: [{name: 'x', url: 'https://a/b/x.elf'}]}).length, 1);
+  assert.equal(repoOf('owner/repo.git'), 'owner/repo'); assert.equal(normalizeCategory('FTP server'), 'Network');
+});
+
+await test('feed entries join the catalogue; matching repos use the feed version without an API call', async () => {
+  const feed = [
+    {name: 'ftpsrv', version: 'v0.22', url: 'https://github.com/ps5-payload-dev/ftpsrv/releases/download/v0.22/ftpsrv-ps5.elf'},
+    {name: 'Brand New', version: '1.0', url: 'https://github.com/someone/brand-new/releases/download/1.0/new.elf', description: 'New payload'},
+  ];
+  const {store, http} = makeStore({routes: url => url.includes('payloads.json') ? {status: 200, headers: {etag: '"f"'}, body: url.includes('itsPLK') ? feed : []} : {status: 404, body: {}}});
+  await store.refresh({force: true});
+  assert.equal(store.entry('ftpsrv').release.tag, 'v0.22');
+  assert.equal(store.entry('ftpsrv').asset.name, 'ftpsrv-ps5.elf');
+  assert.ok(!http.calls.some(c => c.url.includes('/repos/ps5-payload-dev/ftpsrv/')));
+  assert.equal(store.entry('brand-new').source.name, 'Brand New');
+  assert.equal(store.entry('brand-new').status, 'new');
+  store.setFeedsOn(false);
+  assert.equal(store.entry('brand-new'), null);
+});
+
+// ---------------- autoload ----------------
+await test('autoload: parse, add with wait, keep foreign lines, move, remove with its wait', () => {
+  let lines = parseAutoload('# mine\n@sync\n!5000\nftpsrv-ps5.elf\n!1000\nkstuff.elf\n');
+  assert.deepEqual(autoloadOrder(lines), ['ftpsrv-ps5.elf', 'kstuff.elf']);
+  lines = addToAutoload(lines, 'BFpilot.elf');
+  assert.deepEqual(autoloadOrder(lines), ['ftpsrv-ps5.elf', 'kstuff.elf', 'BFpilot.elf']);
+  assert.equal(addToAutoload(lines, 'BFpilot.elf'), lines);
+  assert.throws(() => addToAutoload(lines, 'elfldr-ps5.elf'), /autoloader itself/);
+  lines = moveInAutoload(lines, 'BFpilot.elf', -1);
+  assert.deepEqual(autoloadOrder(lines), ['ftpsrv-ps5.elf', 'BFpilot.elf', 'kstuff.elf']);
+  lines = removeFromAutoload(lines, 'ftpsrv-ps5.elf');
+  const text = serializeAutoload(lines);
+  assert.ok(text.startsWith('# mine\n@sync\n'));
+  assert.ok(!text.includes('!5000'));
+  assert.ok(text.includes('!1000\nkstuff.elf'));
+  assert.ok(text.endsWith('\n'));
+});
+
+// ---------------- library ----------------
+await test('library: lists payloads in autoload order, toggles, records versions, deletes', () => {
+  const fs = fakeFs();
+  const dir = '/data/ps5_autoloader';
+  fs.mkdir(dir);
+  fs.writeFile(`${dir}/a.elf`, 'A'); fs.writeFile(`${dir}/b.bin`, 'BB'); fs.writeFile(`${dir}/notes.txt`, 'x');
+  fs.writeFile(`${dir}/autoload.txt`, '!1000\nb.bin\nghost.elf\n');
+  const lib = createLibrary({FileSystem: fs, payloadDir: () => dir});
+  assert.deepEqual(lib.list().map(i => [i.name, i.autoload]), [['b.bin', 1], ['a.elf', 0]]);
+  assert.deepEqual(lib.missing(), ['ghost.elf']);
+  lib.setAutoload('a.elf', true);
+  assert.equal(lib.list().find(i => i.name === 'a.elf').autoload, 3);
+  lib.recordVersion('a.elf', 'v2', 'x');
+  assert.equal(lib.list().find(i => i.name === 'a.elf').version, 'v2');
+  lib.remove('a.elf');
+  assert.ok(!fs.files.has(`${dir}/a.elf`));
+  assert.ok(!fs.files.get(`${dir}/autoload.txt`).includes('a.elf'));
+  assert.ok(validPayloadName('kstuff-lite-1.11.elf')); assert.ok(!validPayloadName('../x.elf')); assert.ok(!validPayloadName('a.txt'));
+});
+
+await test('payload job records the version and can load after download', async () => {
+  const fs = fakeFs();
+  const loaded = [];
+  const lib = createLibrary({FileSystem: fs, payloadDir: () => '/data/ps5_autoloader'});
+  const http = fakeHttp(githubRoutes(releasesFor));
+  const store = createStore({FileSystem: fs, http, library: lib, agent: {load: async name => loaded.push(name)},
+    Downloads: {enqueue: o => { fs.writeFile(o.destination, 'E'); return task({}); }}, Packages: {}, Archives: {}, sleep: async () => {}});
+  await store.refresh({force: true});
+  store.enqueue('ftpsrv', null, {loadAfter: true});
+  await until(() => store.jobs()[0].state === 'done');
+  assert.deepEqual(loaded, ['ftpsrv-ps5.elf']);
+  assert.match(store.jobs()[0].message, /and loaded/);
+  assert.equal(lib.versions()['ftpsrv-ps5.elf'].version, store.entry('ftpsrv').release.tag);
+});
+
+console.log(`\n${passed} passed${process.exitCode ? ', some FAILED' : ''}`);

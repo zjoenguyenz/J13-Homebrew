@@ -1,0 +1,4 @@
+node_modules/
+ios/J13PS.xcodeproj/
+ios/build/
+.DS_Store
