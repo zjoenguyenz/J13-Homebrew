@@ -160,6 +160,12 @@ static int write_file_atomic(const char *path, const char *data, size_t len, int
 }
 
 // The payload folder the app uses: "payloadDir" in the app's state.json, else the default.
+// The PS5 libc has no memmem: a bounded search for "..".
+static int has_dotdot(const char *s, size_t n) {
+  for (size_t i = 0; i + 1 < n; i++) if (s[i] == '.' && s[i + 1] == '.') return 1;
+  return 0;
+}
+
 static void payload_dir(char *out, size_t cap) {
   snprintf(out, cap, "%s", DEFAULT_PAYLOAD_DIR);
   char *state = read_file(STATE_PATH, 1 << 20, 0);
@@ -168,7 +174,7 @@ static void payload_dir(char *out, size_t cap) {
   if (k) {
     k += 14;
     char *end = strchr(k, '"');
-    if (end && end - k > 1 && (size_t)(end - k) < cap && k[0] == '/' && !memmem(k, (size_t)(end - k), "..", 2)) {
+    if (end && end - k > 1 && (size_t)(end - k) < cap && k[0] == '/' && !has_dotdot(k, (size_t)(end - k))) {
       memcpy(out, k, (size_t)(end - k)); out[end - k] = 0;
     }
   }
