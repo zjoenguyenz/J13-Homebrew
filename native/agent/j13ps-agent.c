@@ -1083,7 +1083,8 @@ static void safe_boot_enable(int fd, const char *dir, const char *id) {
     if (prev) { write_file_atomic(bak, prev, blen, 0777); free(prev); }
   }
   sbuf_t out = {0};
-  sb_str(&out, "# J13 boot: J13PS Agent loads the rest of the boot list (profile j13-boot) itself.\n");
+  // Payload Manager's own parser is not known to take comment lines: none there.
+  if (!pl) sb_str(&out, "# J13 boot: J13PS Agent loads the rest of the boot list (profile j13-boot) itself.\n");
   if (head.p) sb_add(&out, head.p, head.n);
   sb_str(&out, agent_name(dir)); sb_str(&out, "\n");
   free(head.p); free(tail.p);

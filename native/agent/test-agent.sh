@@ -268,7 +268,7 @@ check "pldmgr: its folder is gone" "$(ls -d $PL/local/hello 2>/dev/null)" ''
 ORIG=$'local/kstuff-ng\n!100\nrepo/nanodns@abc\nrepo/elfldr@abc\n!100\nlocal/a\nlocal/b\n'
 printf '%s' "$ORIG" > $P/autoload.txt; rm -f $P/autoload.txt.j13bak
 contains "pldmgr: safe boot on" "$(curl -s -X POST $L/api/safe-boot)" '"profile":"j13-boot"'
-check "pldmgr: autoload keeps the part up to elfldr, then the agent" "$(grep -v '^#' $P/autoload.txt | tr '\n' '|')" 'local/kstuff-ng|!100|repo/nanodns@abc|repo/elfldr@abc|local/j13ps-agent|'
+check "pldmgr: autoload keeps the part up to elfldr, then the agent (no comment line)" "$(tr '\n' '|' < $P/autoload.txt)" 'local/kstuff-ng|!100|repo/nanodns@abc|repo/elfldr@abc|local/j13ps-agent|'
 check "pldmgr: the agent loads the rest" "$(tr '\n' '|' < /tmp/agentroot/j13ps-hb/profiles/j13-boot.txt)" '!100|local/a|local/b|'
 check "pldmgr: agent installed as a local payload" "$(tr -d '\177' < $PL/local/j13ps-agent/j13ps-agent.elf)" 'ELFagent'
 contains "pldmgr: agent folder has meta.json" "$(cat $PL/local/j13ps-agent/meta.json)" '"filename": "j13ps-agent.elf"'
