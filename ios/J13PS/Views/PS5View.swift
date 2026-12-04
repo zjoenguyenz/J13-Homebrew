@@ -6,6 +6,9 @@ struct PS5View: View {
     @State private var pin = ""
     @State private var working = false
     @State private var nightly = NightlyCheck.enabled
+    /// The number pad has no return key: a Done button above it, a tap on Connect / Pair,
+    /// or the sixth PIN digit closes it.
+    @FocusState private var typing: Bool
 
     var body: some View {
         @Bindable var model = model
@@ -16,16 +19,19 @@ struct PS5View: View {
                         .keyboardType(.numbersAndPunctuation)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .focused($typing)
+                        .submitLabel(.go)
+                        .onSubmit { run { await model.connect() } }
                     HStack {
-                        Button("Connect") { run { await model.connect() } }
+                        Button("Connect") { typing = false; run { await model.connect() } }
                         Spacer()
-                        Button("Find PS5") { run { await model.scan() } }
+                        Button("Find PS5") { typing = false; run { await model.scan() } }
                     }
                     .disabled(working)
                 } header: {
                     Text("PS5")
                 } footer: {
-                    Text("Start J13PS Agent first: J13PS on the PS5 > Settings > Start agent. The iPhone must be on the same Wi-Fi.")
+                    Text("Start J13PS Agent first: J13PS on the PS5 > Settings > Start agent, or let J13 boot start it. The iPhone must be on the same Wi-Fi.")
                 }
 
                 if let info = model.info {
@@ -37,13 +43,19 @@ struct PS5View: View {
                     }
                     if !info.paired {
                         Section {
-                            TextField("6-digit PIN", text: $pin).keyboardType(.numberPad)
-                            Button("Pair") { run { await model.pair(pin: pin); pin = "" } }
+                            TextField("6-digit PIN", text: $pin)
+                                .keyboardType(.numberPad)
+                                .focused($typing)
+                                .onChange(of: pin) { _, value in
+                                    // The sixth digit pairs right away.
+                                    if value.filter(\.isNumber).count == 6 && !working { pairNow() }
+                                }
+                            Button("Pair") { pairNow() }
                                 .disabled(pin.filter(\.isNumber).count != 6 || working)
                         } header: {
                             Text("Pair this iPhone")
                         } footer: {
-                            Text("The PIN is shown on the PS5 in J13PS > Settings > Phone app. It changes every time the agent starts; pairing is kept.")
+                            Text("The PIN is shown on the PS5 in J13PS > Settings > Phone app. When J13 boot started the agent, it is also in /data/j13ps-hb/agent-pin.txt (FTP). It changes every time the agent starts; pairing is kept.")
                         }
                     } else {
                         Section { Button("Unpair this iPhone", role: .destructive) { model.unpair() } }
@@ -75,8 +87,21 @@ struct PS5View: View {
                 }
             }
             .navigationTitle("PS5")
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { typing = false }
+                }
+            }
             .overlay { if working { ProgressView() } }
         }
+    }
+
+    private func pairNow() {
+        typing = false
+        let code = pin
+        run { await model.pair(pin: code); pin = "" }
     }
 
     private func run(_ action: @escaping @MainActor () async -> Void) {
