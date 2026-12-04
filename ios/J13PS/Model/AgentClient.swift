@@ -13,11 +13,20 @@ struct AgentInfo: Codable, Equatable, Sendable {
 }
 
 struct PayloadFile: Codable, Identifiable, Hashable, Sendable {
+    /// What the agent and autoload.txt call it: a file name, or a Payload Manager
+    /// folder ("local/kstuff-ng", "repo/elfldr@e8cce5d1").
     var name: String
     var size: Int64
     var mtime: Int64
     var hasOld: Bool?
+    /// The payload file itself (agent 0.5+); Payload Manager folders add kind/title/version from meta.json.
+    var file: String?
+    var kind: String?
+    var title: String?
+    var version: String?
     var id: String { name }
+    var fileName: String { file ?? name }
+    var displayName: String { (title?.isEmpty == false ? title : nil) ?? name }
 }
 
 struct RunningPayload: Codable, Hashable, Sendable {
@@ -43,6 +52,7 @@ private struct ItemsOf<T: Codable & Sendable>: Codable, Sendable { var items: [T
 
 struct PayloadList: Codable, Sendable {
     var dir: String
+    var layout: String?
     var items: [PayloadFile]
 }
 
@@ -123,8 +133,12 @@ struct AgentClient: Sendable {
         try JSONDecoder().decode(PayloadList.self, from: try await send("/api/payloads"))
     }
 
-    func upload(name: String, data: Data) async throws {
-        _ = try await send("/api/payloads?\(Self.query(name))", method: "PUT", body: data, timeout: 120)
+    /// Returns the name the agent filed it under ("local/<name>" with Payload Manager).
+    @discardableResult
+    func upload(name: String, data: Data) async throws -> String {
+        struct Uploaded: Decodable { var name: String }
+        let reply = try await send("/api/payloads?\(Self.query(name))", method: "PUT", body: data, timeout: 120)
+        return (try? JSONDecoder().decode(Uploaded.self, from: reply))?.name ?? name
     }
 
     func delete(name: String) async throws {

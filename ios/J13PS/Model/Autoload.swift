@@ -24,6 +24,13 @@ struct AutoloadFile: Equatable, Sendable {
         name.range(of: #"^(elfldr|umtx|lapse|kexp)[^/]*\.(elf|bin)$"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
+    /// The ELF loader and the agent itself: never unloaded, stopped or deleted from the phone
+    /// (with Payload Manager they are ordinary lines of autoload.txt).
+    static func essential(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.contains("elfldr") || lower.contains("j13ps-agent")
+    }
+
     var order: [String] {
         lines.compactMap { if case .payload(let name) = $0.kind { return name } else { return nil } }
     }

@@ -17,6 +17,7 @@ import {createGitHub} from './github.js';
 import {BUILTIN_SOURCES, mergeSources, parseSourcesText} from './sources.js';
 import {DEFAULT_FEEDS, parseFeed, parseFirmwareRange, compatibility} from './feeds.js';
 import {pickRelease, pickAsset, rankAssets, actionKind, safeFileName, kindOf, formatBytes, normalizeSha256} from './assets.js';
+import {placePayload, resolvePayloadDir} from './library.js';
 
 export const ROOT = '/data/j13ps-hb';
 const STATE_PATH = `${ROOT}/state.json`;
@@ -452,9 +453,10 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
       target = 'installed';
       await removeQuietly(folder);
     } else if (job.kind === 'payload') {
-      target = savePayload(job, file);
+      const placed = savePayload(job, file);
+      target = placed.path;
       await removeQuietly(folder);
-      const saved = target.split('/').pop();
+      const saved = placed.name;
       try { library?.recordVersion(saved, job.tag, job.sourceId); } catch (error) { log('[store] version record', error.message); }
       if (job.loadAfter && agent) {
         job.message = 'Loading';
@@ -497,12 +499,13 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
     log('[store] job', job.id, 'package installed', path.split('/').pop());
   }
 
+  function payloadDir() { return resolvePayloadDir(FileSystem, state.settings.payloadDir, DEFAULT_PAYLOAD_DIR); }
+
+  /** Returns {path, name}; with Payload Manager the payload gets its own local/<name> folder. */
   function savePayload(job, file) {
-    const dir = state.settings.payloadDir || DEFAULT_PAYLOAD_DIR;
-    ensureDir(dir);
     job.state = 'moving';
     const name = safeFileName(job.saveAs || job.asset.name, `${job.sourceId}.elf`);
-    return moveIntoPlace(file, `${dir}/${name}`);
+    return placePayload(FileSystem, payloadDir(), file, name, now);
   }
 
   // Directories under `root` (depth <= 3) that hold an eboot.bin: app folders.
@@ -556,10 +559,8 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
     }
     const payloads = findPayloads(out);
     if (payloads.length) {
-      const dir = state.settings.payloadDir || DEFAULT_PAYLOAD_DIR;
-      ensureDir(dir);
       job.state = 'moving';
-      const placed = payloads.map(path => moveIntoPlace(path, `${dir}/${safeFileName(path.split('/').pop())}`));
+      const placed = payloads.map(path => placePayload(FileSystem, payloadDir(), path, safeFileName(path.split('/').pop()), now).path);
       await removeQuietly(out);
       return placed.join(', ');
     }
@@ -600,6 +601,7 @@ export function createStore({Downloads, FileSystem, Packages, Archives, Power, N
     sourcesNote: () => sourcesNote,
     lastRefresh: () => state.lastRefresh,
     settings: () => ({...state.settings}),
+    payloadDir,
     paths: {root: ROOT, sources: SOURCES_PATH, usbSources: USB_SOURCES_PATH, homebrew: HOMEBREW_DIR},
   };
 }

@@ -115,13 +115,14 @@ struct PayloadsView: View {
 
     private func rowView(_ row: LibraryRow) -> some View {
         let name = row.file.name
-        let isLua = name.lowercased().hasSuffix(".lua")
+        let isLua = row.file.fileName.lowercased().hasSuffix(".lua")
+        let essential = AutoloadFile.essential(name)
         let process = model.runningProcess(name)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(name).font(.headline)
-                    Text([row.version, ByteCountFormatter.string(fromByteCount: row.file.size, countStyle: .file)].filter { !$0.isEmpty }.joined(separator: " · "))
+                    Text(row.file.displayName).font(.headline)
+                    Text([row.file.displayName == name ? "" : name, row.version, ByteCountFormatter.string(fromByteCount: row.file.size, countStyle: .file)].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -136,11 +137,11 @@ struct PayloadsView: View {
                 } else {
                     Button(isLua ? "Lua" : "Load now") { Task { await model.load(name) } }
                         .buttonStyle(.borderedProminent)
-                        .disabled(isLua || model.busy.contains(name))
+                        .disabled(isLua || essential || model.busy.contains(name))
                 }
                 Toggle("Autoload", isOn: Binding(get: { row.autoloadPosition > 0 }, set: { on in Task { await model.setAutoload(name, on: on) } }))
                     .toggleStyle(.button)
-                    .disabled(AutoloadFile.neverAutoload(name))
+                    .disabled(AutoloadFile.neverAutoload(name) || essential)
                 Spacer()
                 Menu {
                     Button(model.pinned.contains(name) ? "Unpin" : "Pin to top") { Task { await model.setPinned(name, on: !model.pinned.contains(name)) } }
@@ -150,7 +151,10 @@ struct PayloadsView: View {
                     if row.file.hasOld == true {
                         Button("Roll back to the previous version") { Task { await model.rollback(name) } }
                     }
-                    Button("Delete", role: .destructive) { confirmDelete = name }
+                    // Repository payloads belong to Payload Manager (the agent refuses to delete them).
+                    if row.file.kind != "repo" && !essential {
+                        Button("Delete", role: .destructive) { confirmDelete = name }
+                    }
                 } label: { Image(systemName: "ellipsis.circle").font(.title3) }
             }
         }

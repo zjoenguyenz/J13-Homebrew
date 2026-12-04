@@ -145,7 +145,7 @@ final class AppModel {
             watched = Set((try? await client.names("/api/watch")) ?? [])
             pinned = Set((try? await client.names("/api/pins")) ?? [])
             UserDefaults.standard.set(try? JSONEncoder().encode(versions), forKey: "lastVersions")
-            UserDefaults.standard.set(files.map(\.name), forKey: "lastFiles")
+            UserDefaults.standard.set(Dictionary(files.map { ($0.fileName, $0.name) }, uniquingKeysWith: { first, _ in first }), forKey: "lastFileNames")
         } catch {
             toast = error.localizedDescription
         }
@@ -154,7 +154,7 @@ final class AppModel {
     var rows: [LibraryRow] {
         let order = autoload.order
         let rows: [LibraryRow] = files.map { file in
-            LibraryRow(file: file, autoloadPosition: (order.firstIndex(of: file.name) ?? -1) + 1, version: versions[file.name]?.version ?? "")
+            LibraryRow(file: file, autoloadPosition: (order.firstIndex(of: file.name) ?? -1) + 1, version: versions[file.name]?.version ?? file.version ?? "")
         }
         return rows.sorted { left, right in
             let leftPin: Bool = pinned.contains(left.file.name), rightPin: Bool = pinned.contains(right.file.name)
@@ -263,12 +263,15 @@ final class AppModel {
 
     func status(of item: CatalogueItem) -> ItemStatus {
         guard let file = item.file, item.phoneInstallable else { return .unavailable }
-        let names: [String] = files.isEmpty ? (UserDefaults.standard.stringArray(forKey: "lastFiles") ?? []) : files.map(\.name)
-        guard names.contains(file.name) else { return .get }
+        // Matched by file name: with Payload Manager the payload is filed as "local/<name>".
+        let byFile: [String: String] = files.isEmpty
+            ? (UserDefaults.standard.dictionary(forKey: "lastFileNames") as? [String: String] ?? [:])
+            : Dictionary(files.map { ($0.fileName, $0.name) }, uniquingKeysWith: { first, _ in first })
+        guard let name = byFile[file.name] else { return .get }
         var known = versions
         if known.isEmpty, let data = UserDefaults.standard.data(forKey: "lastVersions"),
            let saved = try? JSONDecoder().decode([String: PayloadVersion].self, from: data) { known = saved }
-        return known[file.name]?.version == item.version ? .installed : .update
+        return known[name]?.version == item.version ? .installed : .update
     }
 
     var updates: [CatalogueItem] { items.filter { status(of: $0) == .update && $0.compatibility(with: consoleFirmware) != .no } }
@@ -347,8 +350,8 @@ final class AppModel {
                 throw AgentError(message: "\(file.name) is not an ELF payload (damaged download?)")
             }
             toast = "Sending to the PS5..."
-            let name = file.name.replacingOccurrences(of: "[^A-Za-z0-9._ ()+-]", with: "_", options: .regularExpression)
-            try await client.upload(name: name, data: data)
+            let fileName = file.name.replacingOccurrences(of: "[^A-Za-z0-9._ ()+-]", with: "_", options: .regularExpression)
+            let name = try await client.upload(name: fileName, data: data)
             versions = (try? await client.versions()) ?? versions
             versions[name] = PayloadVersion(version: item.version, source: item.id, at: Date().timeIntervalSince1970 * 1000)
             try await client.setVersions(versions)

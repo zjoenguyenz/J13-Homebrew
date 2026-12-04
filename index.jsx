@@ -17,7 +17,7 @@ import {useInterfaceSounds} from './sounds.js';
 import {createHttpAdapter} from './state/http.js';
 import {createLog} from './state/log.js';
 import {createStore, DEFAULT_PAYLOAD_DIR} from './state/store.js';
-import {createLibrary} from './state/library.js';
+import {createLibrary, resolvePayloadDir} from './state/library.js';
 import {createAgentClient, AGENT_PORT} from './state/agent.js';
 import {installWidgets, widgetList, WIDGETS_DIR} from './state/widgets.js';
 import {CATEGORIES, iconOf} from './state/sources.js';
@@ -25,7 +25,7 @@ import {fwNumber} from './state/feeds.js';
 import {KIND_INFO, formatBytes, ago} from './state/assets.js';
 import {Button, PrimaryButton, Badge, Progress, Icon, Section, jobLine, plainText, hint, small, body} from './ui.jsx';
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 const BACKUP_DIR = '/data/j13ps-hb/backups';
 const PAYLOAD_DIRS = [DEFAULT_PAYLOAD_DIR, '/data/payloads', '/mnt/usb0/ps5_autoloader'];
 const ACTIVE = ['queued', 'downloading', 'extracting', 'installing', 'moving'];
@@ -36,7 +36,7 @@ function bootOnce(notify) {
   const log = createLog({FileSystem});
   const http = createHttpAdapter(Http);
   let store = null;
-  const library = createLibrary({FileSystem, payloadDir: () => store?.settings().payloadDir || DEFAULT_PAYLOAD_DIR, log: log.log});
+  const library = createLibrary({FileSystem, payloadDir: () => resolvePayloadDir(FileSystem, store?.settings().payloadDir, DEFAULT_PAYLOAD_DIR), log: log.log});
   const agent = createAgentClient({http, Packages, FileSystem, log: log.log});
   // The console's firmware ("13.60"): the store hides projects stated not to support it,
   // and J13PS Agent / the phone read it from device.json.
@@ -117,7 +117,7 @@ function StorePage({store, category, onOpen, onMessage = () => {}}) {
 // ---------------------------------------------------------------- Detail
 function destinationOf(kind, store) {
   if (kind === 'pkg') return 'installed on the console';
-  if (kind === 'payload') return `saved to ${store.settings().payloadDir}`;
+  if (kind === 'payload') return `saved to ${store.payloadDir()}`;
   if (kind === 'image') return `copied to ${store.paths.homebrew}`;
   if (kind === 'archive') return 'extracted, then installed or set up';
   return 'kept in the download folder';
@@ -217,23 +217,29 @@ function DetailPage({store, id, onClose, onMessage}) {
 }
 
 // ---------------------------------------------------------------- Payloads
+// The ELF loader and the agent: never unloaded, loaded again or deleted from here
+// (with Payload Manager they are ordinary autoload lines).
+const essential = name => /elfldr|j13ps-agent/i.test(name);
+
 function PayloadRow({item, total, onLoad, onToggle, onMove, onDelete, onPin, onWatch, onRollback}) {
+  const keep = essential(item.name);
+  const label = item.title && item.title !== item.name ? `${item.title} (${item.name})` : item.name;
   return (
     <View className="px-5 py-3 gap-2 rounded-2xl border-2 border-edge bg-panel">
       <View className="flex-row items-center justify-between">
         <View className="flex-row items-center gap-3 flex-1">
           <Text className={`font-inter text-sm w-[72px] ${item.autoload ? 'text-ok' : 'text-muted'}`}>{item.autoload ? `Auto #${item.autoload}` : 'Manual'}</Text>
-          <Text className="font-inter text-lg text-white flex-1 truncate">{`${item.pinned ? '* ' : ''}${item.name}`}</Text>
+          <Text className="font-inter text-lg text-white flex-1 truncate">{`${item.pinned ? '* ' : ''}${label}`}</Text>
           {item.watched ? <Text className="font-inter text-xs text-accent">keep running</Text> : null}
         </View>
         <Text style={small}>{`${item.version ? `${item.version} · ` : ''}${formatBytes(item.size)}`}</Text>
       </View>
       <View className="flex-row gap-3">
-        <Button label="Load now" onPress={() => onLoad(item.name)} />
-        <Button label={item.autoload ? 'Autoload: on' : 'Autoload: off'} onPress={() => onToggle(item.name, !item.autoload)} />
+        {keep ? null : <Button label="Load now" onPress={() => onLoad(item.name)} />}
+        {keep ? null : <Button label={item.autoload ? 'Autoload: on' : 'Autoload: off'} onPress={() => onToggle(item.name, !item.autoload)} />}
         {item.autoload > 1 ? <Button label="Earlier" onPress={() => onMove(item.name, -1)} /> : null}
         {item.autoload && item.autoload < total ? <Button label="Later" onPress={() => onMove(item.name, 1)} /> : null}
-        <Button label="Delete" onPress={() => onDelete(item.name)} />
+        {keep || item.kind === 'repo' ? null : <Button label="Delete" onPress={() => onDelete(item.name)} />}
       </View>
       <View className="flex-row gap-3">
         <Button label={item.pinned ? 'Unpin' : 'Pin to top'} onPress={() => onPin(item.name, !item.pinned)} />
@@ -499,7 +505,7 @@ function SettingsPage({store, log, agent, onMessage}) {
           </View>
         </Section>
         <Section title="PAYLOAD FOLDER">
-          <Text style={body}>{`Payloads are saved to ${settings.payloadDir}`}</Text>
+          <Text style={body}>{store.payloadDir() === settings.payloadDir ? `Payloads are saved to ${settings.payloadDir}` : `Payloads are saved to ${store.payloadDir()} (Payload Manager, one folder each)`}</Text>
           <Text style={small}>Point this at the folder your autoloader or Payload Manager reads.</Text>
           <View className="flex-row gap-3">
             {PAYLOAD_DIRS.map(dir => (

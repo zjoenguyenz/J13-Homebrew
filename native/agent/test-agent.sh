@@ -114,7 +114,7 @@ contains "profile delete" "$(curl -s -H "$H" -X DELETE "$R/api/profile?id=game")
 printf '\177ELFV1' > /tmp/v1.elf; printf '\177ELFV2' > /tmp/v2.elf
 curl -s -H "$H" -X PUT --data-binary @/tmp/v1.elf "$R/api/payloads?name=roll.elf" > /dev/null
 curl -s -H "$H" -X PUT --data-binary @/tmp/v2.elf "$R/api/payloads?name=roll.elf" > /dev/null
-contains "update keeps .old" "$(curl -s -H "$H" $R/api/payloads)" '"name":"roll.elf","size":6,'
+contains "update keeps .old" "$(curl -s -H "$H" $R/api/payloads)" '"name":"roll.elf","file":"roll.elf","size":6,'
 contains "list shows hasOld" "$(curl -s -H "$H" $R/api/payloads | grep -o '"name":"roll.elf"[^}]*')" '"hasOld":true'
 contains "rollback" "$(curl -s -H "$H" -X POST "$R/api/rollback?name=roll.elf")" '"ok":true'
 check "rolled back to V1" "$(tr -d '\177' < /tmp/agentroot/ps5_autoloader/roll.elf)" ELFV1
@@ -211,6 +211,70 @@ check "pins restored" "$(cat /tmp/agentroot/j13ps-hb/pins.txt)" 'a.elf'
 check "nothing written outside" "$(ls /tmp/agentroot/evil.txt /tmp/evil.txt 2>/dev/null)" ''
 check "pre-restore copy kept" "$(ls /tmp/agentroot/j13ps-hb/backups/ | grep -c pre-restore)" 1
 check "not a backup refused" "$(curl -s -o /dev/null -w '%{http_code}' -X POST --data-binary 'hello' $L/api/restore)" 400
+quit_agent
+
+# ---- Payload Manager (itsPLK) layout: /data/pldmgr/payloads/{local,repo}/<folder>/
+P=/tmp/agentroot/pldmgr; PL=$P/payloads
+mkdir -p $PL/local/kstuff-ng $PL/repo/elfldr@abc $PL/repo/nanodns@abc $PL/repo/multi@abc $PL/local/a $PL/local/b
+printf '\177ELFks' > $PL/local/kstuff-ng/kstuff-ng-1.0.2.elf
+printf '{"schema": 2, "kind": "local", "filename": "kstuff-ng-1.0.2.elf"}' > $PL/local/kstuff-ng/meta.json
+printf '\177ELFldr' > $PL/repo/elfldr@abc/elfldr_v0.28.elf
+printf '{"schema": 2, "kind": "repo", "filename": "elfldr_v0.28.elf", "name": "elfldr", "version": "v0.28"}' > $PL/repo/elfldr@abc/meta.json
+printf '\177ELFdns' > $PL/repo/nanodns@abc/nanodns.elf
+printf '{"schema": 2, "kind": "repo", "name": "NanoDNS", "version": "v1.2"}' > $PL/repo/nanodns@abc/meta.json
+printf '\177ELF1' > $PL/repo/multi@abc/one.elf; printf '\177ELF2' > $PL/repo/multi@abc/two.elf
+printf '\177ELFa' > $PL/local/a/a.elf; printf '\177ELFb' > $PL/local/b/b.elf
+printf 'AGENT1\n8891\n' | "$AGENT" > /dev/null 2>&1 & sleep 0.5
+contains "pldmgr: info names the layout" "$(curl -s $L/api/info)" '"dir":"/tmp/agentroot/pldmgr","layout":"pldmgr"'
+LIST=$(curl -s $L/api/payloads)
+contains "pldmgr: local payload via meta.json" "$LIST" '"name":"local/kstuff-ng","file":"kstuff-ng-1.0.2.elf"'
+contains "pldmgr: repo payload with title and version" "$LIST" '"name":"repo/nanodns@abc","file":"nanodns.elf"'
+contains "pldmgr: meta title and version" "$LIST" '"kind":"repo","title":"NanoDNS","version":"v1.2"'
+case "$LIST" in *multi@abc*) echo "FAIL ambiguous folder listed"; fail=1;; *) echo "ok   pldmgr: a folder with two ELFs and no meta.json is not listed";; esac
+: > /tmp/loaded.bin
+contains "pldmgr: load by folder name" "$(curl -s -X POST "$L/api/load?name=local/kstuff-ng")" '"ok":true'
+sleep 0.3
+check "pldmgr: the loader got the folder's ELF" "$(tr -d '\177' < /tmp/loaded.bin)" 'ELFks|'
+check "pldmgr: traversal refused" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$L/api/load?name=local/../../x")" 400
+check "pldmgr: flat names refused" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$L/api/load?name=a.elf")" 400
+check "pldmgr: missing folder" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$L/api/load?name=local/nope")" 404
+cp /tmp/sleepy.elf /tmp/nanodns; cp /tmp/sleepy.elf /tmp/elfldr
+/tmp/nanodns 60 & DP=$!; /tmp/elfldr 60 & EP=$!; sleep 0.3
+RUN=$(curl -s $L/api/running)
+contains "pldmgr: running payload named by folder" "$RUN" "\"pid\":$DP,\"name\":\"nanodns\",\"file\":\"repo/nanodns@abc\""
+case "$RUN" in *"\"pid\":$EP"*) echo "FAIL pldmgr: elfldr listed"; fail=1;; *) echo "ok   pldmgr: elfldr is not listed";; esac
+contains "pldmgr: stop" "$(curl -s -X POST "$L/api/stop?pid=$DP")" '"ok":true'
+kill $EP 2>/dev/null
+printf '\177ELFh1' > /tmp/h1.elf; printf '\177ELFh2' > /tmp/h2.elf
+contains "pldmgr: upload makes a local folder" "$(curl -s -X PUT --data-binary @/tmp/h1.elf "$L/api/payloads?name=hello.elf")" '"name":"local/hello"'
+contains "pldmgr: upload writes meta.json" "$(cat $PL/local/hello/meta.json)" '"filename": "hello.elf"'
+curl -s -X PUT --data-binary @/tmp/h2.elf "$L/api/payloads?name=hello.elf" > /dev/null
+contains "pldmgr: update keeps .old" "$(curl -s $L/api/payloads | grep -o '"name":"local/hello"[^}]*')" '"hasOld":true'
+contains "pldmgr: rollback" "$(curl -s -X POST "$L/api/rollback?name=local/hello")" '"ok":true'
+check "pldmgr: rolled back" "$(tr -d '\177' < $PL/local/hello/hello.elf)" ELFh1
+check "pldmgr: repo payloads are not deleted" "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$L/api/payloads?name=repo/nanodns@abc")" 403
+contains "pldmgr: delete a local payload" "$(curl -s -X DELETE "$L/api/payloads?name=local/hello")" '"ok":true'
+check "pldmgr: its folder is gone" "$(ls -d $PL/local/hello 2>/dev/null)" ''
+# J13 boot through Payload Manager: the part up to elfldr stays, the agent loads the rest
+ORIG=$'local/kstuff-ng\n!100\nrepo/nanodns@abc\nrepo/elfldr@abc\n!100\nlocal/a\nlocal/b\n'
+printf '%s' "$ORIG" > $P/autoload.txt; rm -f $P/autoload.txt.j13bak
+contains "pldmgr: safe boot on" "$(curl -s -X POST $L/api/safe-boot)" '"profile":"j13-boot"'
+check "pldmgr: autoload keeps the part up to elfldr, then the agent" "$(grep -v '^#' $P/autoload.txt | tr '\n' '|')" 'local/kstuff-ng|!100|repo/nanodns@abc|repo/elfldr@abc|local/j13ps-agent|'
+check "pldmgr: the agent loads the rest" "$(tr '\n' '|' < /tmp/agentroot/j13ps-hb/profiles/j13-boot.txt)" '!100|local/a|local/b|'
+check "pldmgr: agent installed as a local payload" "$(tr -d '\177' < $PL/local/j13ps-agent/j13ps-agent.elf)" 'ELFagent'
+contains "pldmgr: agent folder has meta.json" "$(cat $PL/local/j13ps-agent/meta.json)" '"filename": "j13ps-agent.elf"'
+contains "pldmgr: status" "$(curl -s $L/api/safe-boot)" '"agentInFolder":true,"limit":2,"layout":"pldmgr"'
+quit_agent
+: > /tmp/loaded.bin; boot_agent
+check "pldmgr: boot loads the rest of the list" "$(tr -d '\177' < /tmp/loaded.bin)" 'ELFa|ELFb|'
+contains "pldmgr: safe boot off" "$(curl -s -X DELETE $L/api/safe-boot)" '"ok":true'
+check "pldmgr: autoload.txt is the owner's list again" "$(cat $P/autoload.txt)" "$(printf '%s' "$ORIG")"
+check "pldmgr: owner's list backed up" "$(cat $P/autoload.txt.j13bak)" "$(printf '%s' "$ORIG")"
+printf 'local/a\nlocal/b\n' > $P/autoload.txt
+check "pldmgr: a list without elfldr is refused" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $L/api/safe-boot)" 409
+check "pldmgr: refused list left alone" "$(tr '\n' '|' < $P/autoload.txt)" 'local/a|local/b|'
+printf 'J13PS-BACKUP 1\n=== autoload.txt\n|local/a\n|local/ghost\n' > /tmp/pb.txt
+contains "pldmgr: restore names missing folders" "$(curl -s -X POST --data-binary @/tmp/pb.txt $L/api/restore)" '"missingPayloads":["local/ghost"]'
 quit_agent
 
 kill $LOADER 2>/dev/null

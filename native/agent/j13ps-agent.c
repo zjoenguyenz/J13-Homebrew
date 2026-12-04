@@ -51,10 +51,14 @@
 #ifndef LOADER_PORT
 #define LOADER_PORT 9021
 #endif
-#define AGENT_VERSION "0.4.0"
+#define AGENT_VERSION "0.5.0"
 #define DEFAULT_PORT 8891
 #define HB_DIR AGENT_ROOT "/j13ps-hb"
 #define DEFAULT_PAYLOAD_DIR AGENT_ROOT "/ps5_autoloader"
+// itsPLK Payload Manager: one folder per payload under payloads/local and
+// payloads/repo (the .elf named by its meta.json), autoload.txt lists folders.
+#define PLDMGR_DIR AGENT_ROOT "/pldmgr"
+#define AGENT_REF "local/j13ps-agent"
 #define PIN_PATH HB_DIR "/agent-pin.txt"
 #define TOKENS_PATH HB_DIR "/agent-tokens.txt"
 #define VERSIONS_PATH HB_DIR "/payload-versions.json"
@@ -88,6 +92,8 @@ static int g_port = DEFAULT_PORT;
 static int g_bad_pins = 0;
 static void user_stopped(const char *file, int pid);
 static void watch_event(const char *line);
+static int json_string_after(const char *text, const char *key, char *out, size_t cap);
+static int g_loader_wait = 0;   // seconds load_payload keeps retrying the ELF loader (safe boot)
 
 // ---------------------------------------------------------------- small helpers
 static int write_all(int fd, const void *buf, size_t n) {
@@ -166,19 +172,35 @@ static int has_dotdot(const char *s, size_t n) {
   return 0;
 }
 
+static int is_dir(const char *p) { struct stat st; return !stat(p, &st) && S_ISDIR(st.st_mode); }
+static int is_file(const char *p) { struct stat st; return !stat(p, &st) && S_ISREG(st.st_mode); }
+
+// A Payload Manager root: <dir>/payloads/local or <dir>/payloads/repo exists.
+static int pldmgr_layout(const char *dir) {
+  char p[600];
+  snprintf(p, sizeof p, "%s/payloads/local", dir);
+  if (is_dir(p)) return 1;
+  snprintf(p, sizeof p, "%s/payloads/repo", dir);
+  return is_dir(p);
+}
+
+// The app's chosen folder wins, except the app's default: when Payload Manager
+// is installed the owner's payloads live there.
 static void payload_dir(char *out, size_t cap) {
   snprintf(out, cap, "%s", DEFAULT_PAYLOAD_DIR);
   char *state = read_file(STATE_PATH, 1 << 20, 0);
-  if (!state) return;
-  char *k = strstr(state, "\"payloadDir\":\"");
-  if (k) {
-    k += 14;
-    char *end = strchr(k, '"');
-    if (end && end - k > 1 && (size_t)(end - k) < cap && k[0] == '/' && !has_dotdot(k, (size_t)(end - k))) {
-      memcpy(out, k, (size_t)(end - k)); out[end - k] = 0;
+  if (state) {
+    char *k = strstr(state, "\"payloadDir\":\"");
+    if (k) {
+      k += 14;
+      char *end = strchr(k, '"');
+      if (end && end - k > 1 && (size_t)(end - k) < cap && k[0] == '/' && !has_dotdot(k, (size_t)(end - k))) {
+        memcpy(out, k, (size_t)(end - k)); out[end - k] = 0;
+      }
     }
+    free(state);
   }
-  free(state);
+  if (!strcmp(out, DEFAULT_PAYLOAD_DIR) && pldmgr_layout(PLDMGR_DIR)) snprintf(out, cap, "%s", PLDMGR_DIR);
 }
 
 static int valid_name(const char *name) {
@@ -190,6 +212,117 @@ static int valid_name(const char *name) {
   }
   const char *dot = strrchr(name, '.');
   return dot && (!strcasecmp(dot, ".elf") || !strcasecmp(dot, ".bin") || !strcasecmp(dot, ".lua"));
+}
+
+// Payload Manager names: "local/<folder>" or "repo/<folder>" (e.g. repo/elfldr@e8cce5d1).
+static int valid_ref(const char *ref) {
+  const char *f = !strncmp(ref, "local/", 6) ? ref + 6 : !strncmp(ref, "repo/", 5) ? ref + 5 : 0;
+  if (!f) return 0;
+  size_t n = strlen(f);
+  if (!n || n > 100 || f[0] == '.' || strstr(f, "..")) return 0;
+  for (const char *p = f; *p; p++) {
+    char c = *p;
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strchr("._ ()+-@", c))) return 0;
+  }
+  return 1;
+}
+
+static int is_lua(const char *name) { const char *d = strrchr(name, '.'); return d && !strcasecmp(d, ".lua"); }
+
+// The payload file in a Payload Manager folder: meta.json's "filename", else
+// the folder's only payload file.
+static int folder_payload(const char *folder, char *file, size_t cap) {
+  char mp[700]; snprintf(mp, sizeof mp, "%s/meta.json", folder);
+  char *meta = read_file(mp, 64 * 1024, 0);
+  if (meta) {
+    char fn[160] = "", p[900];
+    int got = json_string_after(meta, "filename", fn, sizeof fn) && valid_name(fn);
+    free(meta);
+    snprintf(p, sizeof p, "%s/%s", folder, fn);
+    if (got && is_file(p)) { snprintf(file, cap, "%s", fn); return 1; }
+  }
+  DIR *d = opendir(folder);
+  if (!d) return 0;
+  int count = 0; struct dirent *e;
+  while ((e = readdir(d))) {
+    char p[900];
+    if (!valid_name(e->d_name) || is_lua(e->d_name)) continue;
+    snprintf(p, sizeof p, "%s/%s", folder, e->d_name);
+    if (!is_file(p)) continue;
+    if (!count) snprintf(file, cap, "%.120s", e->d_name);
+    count++;
+  }
+  closedir(d);
+  return count == 1;
+}
+
+static int valid_payload_name(const char *dir, const char *name) { return pldmgr_layout(dir) ? valid_ref(name) : valid_name(name); }
+
+// The file a payload name loads: <dir>/<name>, or the file in <dir>/payloads/<ref>/.
+static int payload_path(const char *dir, const char *name, char *path, size_t cap) {
+  if (pldmgr_layout(dir)) {
+    if (!valid_ref(name)) return 0;
+    char folder[600], file[160];
+    snprintf(folder, sizeof folder, "%s/payloads/%s", dir, name);
+    if (!folder_payload(folder, file, sizeof file)) return 0;
+    snprintf(path, cap, "%s/%s", folder, file);
+    return 1;
+  }
+  if (!valid_name(name)) return 0;
+  snprintf(path, cap, "%s/%s", dir, name);
+  return 1;
+}
+
+static const char *agent_name(const char *dir) { return pldmgr_layout(dir) ? AGENT_REF : AGENT_FILE; }
+static int is_agent_line(const char *l) { return !strcasecmp(l, AGENT_FILE) || !strcmp(l, AGENT_REF); }
+
+// Every payload in the folder: name (what lists and the API use), file, path.
+typedef struct { char name[128]; char file[128]; char path[600]; } pentry_t;
+#define MAX_ENTRIES 512
+static pentry_t *payload_entries(const char *dir, int *count) {
+  *count = 0;
+  pentry_t *out = malloc(sizeof *out * MAX_ENTRIES);
+  if (!out) return 0;
+  int n = 0;
+  if (pldmgr_layout(dir)) {
+    static const char *kinds[] = {"local", "repo"};
+    for (int k = 0; k < 2; k++) {
+      char kd[600]; snprintf(kd, sizeof kd, "%s/payloads/%s", dir, kinds[k]);
+      DIR *d = opendir(kd);
+      if (!d) continue;
+      struct dirent *e;
+      while (n < MAX_ENTRIES && (e = readdir(d))) {
+        char ref[200], folder[800], file[160];
+        if (e->d_name[0] == '.') continue;
+        snprintf(ref, sizeof ref, "%s/%.120s", kinds[k], e->d_name);
+        if (!valid_ref(ref) || strlen(ref) >= sizeof out[n].name) continue;
+        snprintf(folder, sizeof folder, "%.600s/%.120s", kd, e->d_name);
+        if (!is_dir(folder) || !folder_payload(folder, file, sizeof file)) continue;
+        snprintf(out[n].name, sizeof out[n].name, "%.127s", ref);
+        snprintf(out[n].file, sizeof out[n].file, "%.127s", file);
+        snprintf(out[n].path, sizeof out[n].path, "%.400s/%.127s", folder, file);
+        n++;
+      }
+      closedir(d);
+    }
+  } else {
+    DIR *d = opendir(dir);
+    if (d) {
+      struct dirent *e;
+      while (n < MAX_ENTRIES && (e = readdir(d))) {
+        if (!valid_name(e->d_name)) continue;
+        char p[600]; snprintf(p, sizeof p, "%.400s/%.120s", dir, e->d_name);
+        if (!is_file(p)) continue;
+        snprintf(out[n].name, sizeof out[n].name, "%.127s", e->d_name);
+        snprintf(out[n].file, sizeof out[n].file, "%.127s", e->d_name);
+        snprintf(out[n].path, sizeof out[n].path, "%s", p);
+        n++;
+      }
+      closedir(d);
+    }
+  }
+  *count = n;
+  return out;
 }
 
 static int hexval(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
@@ -311,7 +444,14 @@ static int load_payload(const char *path, char *err, size_t errcap) {
   int s = socket(AF_INET, SOCK_STREAM, 0);
   struct sockaddr_in a; memset(&a, 0, sizeof a);
   a.sin_family = AF_INET; a.sin_port = htons(LOADER_PORT); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (s < 0 || connect(s, (struct sockaddr *)&a, sizeof a)) {
+  // At boot the loader may still be starting: retry for g_loader_wait seconds.
+  int connected = s >= 0 && !connect(s, (struct sockaddr *)&a, sizeof a);
+  for (int tries = 0; !connected && s >= 0 && tries < g_loader_wait * 2; tries++) {
+    close(s); usleep(500000);
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    connected = s >= 0 && !connect(s, (struct sockaddr *)&a, sizeof a);
+  }
+  if (!connected) {
     snprintf(err, errcap, "no ELF loader answers on port %d", LOADER_PORT);
     if (s >= 0) close(s);
     close(file);
@@ -327,34 +467,36 @@ static int load_payload(const char *path, char *err, size_t errcap) {
 
 static void list_payloads(int fd) {
   char dir[256]; payload_dir(dir, sizeof dir);
-  size_t cap = 256 * 1024, o = 0;
+  int pl = pldmgr_layout(dir), n = 0;
+  pentry_t *ents = payload_entries(dir, &n);
+  size_t cap = 512 * 1024, o = 0;
   char *out = malloc(cap);
-  if (!out) { reply_error(fd, 500, "out of memory"); return; }
+  if (!out || !ents) { free(out); free(ents); reply_error(fd, 500, "out of memory"); return; }
   char esc[600];
   json_escape(esc, sizeof esc, dir);
-  o += (size_t)snprintf(out + o, cap - o, "{\"dir\":\"%s\",\"items\":[", esc);
-  DIR *d = opendir(dir);
-  int first = 1;
-  if (d) {
-    struct dirent *e;
-    while ((e = readdir(d)) && o + 1024 < cap) {
-      if (!valid_name(e->d_name)) continue;
-      char path[512]; struct stat st;
-      snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
-      if (stat(path, &st) || !S_ISREG(st.st_mode)) continue;
-      json_escape(esc, sizeof esc, e->d_name);
-      char oldp[600]; struct stat ost;
-      snprintf(oldp, sizeof oldp, "%s.old", path);
-      int has_old = !stat(oldp, &ost) && S_ISREG(ost.st_mode);
-      o += (size_t)snprintf(out + o, cap - o, "%s{\"name\":\"%s\",\"size\":%lld,\"mtime\":%lld,\"hasOld\":%s}", first ? "" : ",", esc,
-        (long long)st.st_size, (long long)st.st_mtime * 1000LL, has_old ? "true" : "false");
-      first = 0;
+  o += (size_t)snprintf(out + o, cap - o, "{\"dir\":\"%s\",\"layout\":\"%s\",\"items\":[", esc, pl ? "pldmgr" : "flat");
+  for (int i = 0; i < n && o + 1200 < cap; i++) {
+    struct stat st;
+    if (stat(ents[i].path, &st)) continue;
+    char oldp[620], en[300], ef[300], extra[600] = "";
+    snprintf(oldp, sizeof oldp, "%s.old", ents[i].path);
+    json_escape(en, sizeof en, ents[i].name);
+    json_escape(ef, sizeof ef, ents[i].file);
+    if (pl) {
+      // Title and version from the folder's meta.json (repo payloads carry both).
+      char mp[620], title[120] = "", version[60] = "", et[260], ev[140];
+      snprintf(mp, sizeof mp, "%s/payloads/%s/meta.json", dir, ents[i].name);
+      char *meta = read_file(mp, 64 * 1024, 0);
+      if (meta) { json_string_after(meta, "name", title, sizeof title); json_string_after(meta, "version", version, sizeof version); free(meta); }
+      json_escape(et, sizeof et, title); json_escape(ev, sizeof ev, version);
+      snprintf(extra, sizeof extra, ",\"kind\":\"%s\",\"title\":\"%s\",\"version\":\"%s\"", strncmp(ents[i].name, "repo/", 5) ? "local" : "repo", et, ev);
     }
-    closedir(d);
+    o += (size_t)snprintf(out + o, cap - o, "%s{\"name\":\"%s\",\"file\":\"%s\",\"size\":%lld,\"mtime\":%lld,\"hasOld\":%s%s}", i ? "," : "", en, ef,
+      (long long)st.st_size, (long long)st.st_mtime * 1000LL, is_file(oldp) ? "true" : "false", extra);
   }
   snprintf(out + o, cap - o, "]}");
   reply_json(fd, 200, out);
-  free(out);
+  free(out); free(ents);
 }
 
 
@@ -419,48 +561,50 @@ static int list_procs(proc_t *out, int cap) {
   return n;
 }
 
-// The payload file a process name belongs to, or 0.
-static int payload_for(const char *procname, const char *dir, char *file, size_t cap) {
+// The payload a process name belongs to (its name in `name`), or 0. Matched
+// against the payload's file name and, for Payload Manager, its folder name.
+static int payload_for(const char *procname, const pentry_t *ents, int n, char *name, size_t cap) {
   char lname[64];
   snprintf(lname, sizeof lname, "%s", procname);
   lower(lname);
   if (!lname[0] || protected_name(lname)) return 0;
-  DIR *d = opendir(dir);
-  if (!d) return 0;
-  struct dirent *e;
-  int found = 0;
-  while (!found && (e = readdir(d))) {
-    if (!valid_name(e->d_name)) continue;
-    char lfile[256], stem[256];
-    snprintf(lfile, sizeof lfile, "%s", e->d_name);
-    lower(lfile);
-    if (protected_name(lfile)) continue;
-    snprintf(stem, sizeof stem, "%s", lfile);
-    char *dot = strrchr(stem, '.'); if (dot) *dot = 0;
-    size_t pl = strlen(lname);
-    // Exact, or the process name is the first 19 characters of the file name / stem.
-    if (!strcmp(lname, lfile) || !strcmp(lname, stem) ||
-        (pl >= 15 && (!strncmp(lfile, lname, pl) || !strncmp(stem, lname, pl)))) {
-      snprintf(file, cap, "%s", e->d_name);
-      found = 1;
+  size_t pl = strlen(lname);
+  for (int i = 0; i < n; i++) {
+    char cands[2][160];
+    snprintf(cands[0], sizeof cands[0], "%s", ents[i].file);
+    const char *slash = strchr(ents[i].name, '/');
+    snprintf(cands[1], sizeof cands[1], "%s", slash ? slash + 1 : "");
+    char *at = strchr(cands[1], '@'); if (at) *at = 0;
+    lower(cands[0]); lower(cands[1]);
+    if (protected_name(cands[0]) || protected_name(cands[1])) continue;
+    for (int c = 0; c < 2; c++) {
+      if (!cands[c][0]) continue;
+      char stem[160]; snprintf(stem, sizeof stem, "%.159s", cands[c]);
+      char *dot = c == 0 ? strrchr(stem, '.') : 0; if (dot) *dot = 0;
+      // Exact, or the process name is the first 19 characters of the file name / stem.
+      if (!strcmp(lname, cands[c]) || !strcmp(lname, stem) ||
+          (pl >= 15 && (!strncmp(cands[c], lname, pl) || !strncmp(stem, lname, pl)))) {
+        snprintf(name, cap, "%s", ents[i].name);
+        return 1;
+      }
     }
   }
-  closedir(d);
-  return found;
+  return 0;
 }
 
 static void list_running(int fd) {
   char dir[256]; payload_dir(dir, sizeof dir);
   static proc_t procs[2048];
-  int n = list_procs(procs, 2048);
+  int n = list_procs(procs, 2048), ne = 0;
+  pentry_t *ents = payload_entries(dir, &ne);
   size_t cap = 128 * 1024, o = 0;
   char *out = malloc(cap);
-  if (!out) { reply_error(fd, 500, "out of memory"); return; }
+  if (!out || !ents) { free(out); free(ents); reply_error(fd, 500, "out of memory"); return; }
   o += (size_t)snprintf(out + o, cap - o, "{\"items\":[");
   int first = 1;
   for (int i = 0; i < n && o + 600 < cap; i++) {
     char file[256];
-    if (procs[i].pid == getpid() || !payload_for(procs[i].name, dir, file, sizeof file)) continue;
+    if (procs[i].pid == getpid() || !payload_for(procs[i].name, ents, ne, file, sizeof file)) continue;
     char en[160], ef[300];
     json_escape(en, sizeof en, procs[i].name);
     json_escape(ef, sizeof ef, file);
@@ -470,26 +614,29 @@ static void list_running(int fd) {
   }
   snprintf(out + o, cap - o, "]}");
   reply_json(fd, 200, out);
-  free(out);
+  free(out); free(ents);
 }
 
 static int stop_payload(int pid, char *err, size_t errcap) {
   char dir[256]; payload_dir(dir, sizeof dir);
   static proc_t procs[2048];
-  int n = list_procs(procs, 2048);
+  int n = list_procs(procs, 2048), ne = 0;
+  pentry_t *ents = payload_entries(dir, &ne);
+  if (!ents) { snprintf(err, errcap, "out of memory"); return 500; }
+  int status = 404;
+  snprintf(err, errcap, "no process %d", pid);
   for (int i = 0; i < n; i++) {
     if (procs[i].pid != pid) continue;
     char file[256];
-    if (pid == getpid() || !payload_for(procs[i].name, dir, file, sizeof file)) {
+    if (pid == getpid() || !payload_for(procs[i].name, ents, ne, file, sizeof file)) {
       snprintf(err, errcap, "process %d is not a payload; only payloads can be stopped", pid);
-      return 403;
-    }
-    if (kill(pid, SIGKILL)) { snprintf(err, errcap, "cannot stop process %d (%s)", pid, strerror(errno)); return 500; }
-    user_stopped(file, pid);
-    return 200;
+      status = 403;
+    } else if (kill(pid, SIGKILL)) { snprintf(err, errcap, "cannot stop process %d (%s)", pid, strerror(errno)); status = 500; }
+    else { user_stopped(file, pid); status = 200; }
+    break;
   }
-  snprintf(err, errcap, "no process %d", pid);
-  return 404;
+  free(ents);
+  return status;
 }
 
 // ---------------------------------------------------------------- homebrew shelf
@@ -627,9 +774,11 @@ static void run_profile(int fd, const char *id) {
       continue;
     }
     char err[200] = "", fp[512], en[300];
-    int good = valid_name(line) && strcasecmp(strrchr(line, '.'), ".lua");
-    if (good) { snprintf(fp, sizeof fp, "%s/%s", dir, line); good = !load_payload(fp, err, sizeof err); }
-    else snprintf(err, sizeof err, "not an ELF payload name");
+    int good = valid_payload_name(dir, line);
+    if (!good) snprintf(err, sizeof err, "not a payload name");
+    else if (!payload_path(dir, line, fp, sizeof fp)) { good = 0; snprintf(err, sizeof err, "no such payload"); }
+    else if (is_lua(fp)) { good = 0; snprintf(err, sizeof err, "not an ELF payload"); }
+    else good = !load_payload(fp, err, sizeof err);
     if (good) ok++; else failed++;
     json_escape(en, sizeof en, line);
     char ee[300]; json_escape(ee, sizeof ee, err);
@@ -643,6 +792,21 @@ static void run_profile(int fd, const char *id) {
   free(out);
 }
 
+
+// ---------------------------------------------------------------- text buffer
+typedef struct { char *p; size_t n, cap; int bad; } sbuf_t;
+static void sb_add(sbuf_t *b, const char *s, size_t n) {
+  if (b->bad) return;
+  if (b->n + n + 1 > b->cap) {
+    size_t cap = b->cap ? b->cap * 2 : 16384;
+    while (cap < b->n + n + 1) cap *= 2;
+    char *np = realloc(b->p, cap);
+    if (!np) { b->bad = 1; return; }
+    b->p = np; b->cap = cap;
+  }
+  memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
+}
+static void sb_str(sbuf_t *b, const char *s) { sb_add(b, s, strlen(s)); }
 
 // ---------------------------------------------------------------- safe boot
 // Opt-in "J13 boot": autoload.txt holds only j13ps-agent.elf, and the agent
@@ -732,6 +896,7 @@ static void safe_boot_run(void) {
   long waited = 0;
   int ok = 0, failed = 0;
   char *save = 0;
+  g_loader_wait = 30;   // the boot list may start before elfldr listens
   for (char *l = strtok_r(text, "\n", &save); l; l = strtok_r(0, "\n", &save)) {
     while (*l == ' ' || *l == '\t') l++;
     l[strcspn(l, "\r")] = 0;
@@ -741,15 +906,17 @@ static void safe_boot_run(void) {
       if (ms > 0 && ms <= 30000 && waited + ms <= 50000) { usleep((useconds_t)ms * 1000); waited += ms; }
       continue;
     }
-    if (!strcasecmp(l, AGENT_FILE) || !valid_name(l) || !strrchr(l, '.') || !strcasecmp(strrchr(l, '.'), ".lua")) continue;
+    char fp[700], err[200];
+    if (is_agent_line(l)) continue;
+    if (!payload_path(dir, l, fp, sizeof fp)) { failed++; snprintf(line, sizeof line, "safe boot: %.127s not found", l); watch_event(line); continue; }
+    if (is_lua(fp)) continue;
     snprintf(g_boot.current, sizeof g_boot.current, "%.127s", l);
     boot_write(&g_boot);  // journaled BEFORE the load: a hang here names the suspect
-    char fp[512], err[200];
-    snprintf(fp, sizeof fp, "%s/%s", dir, l);
     if (load_payload(fp, err, sizeof err)) { failed++; snprintf(line, sizeof line, "safe boot: %.127s failed: %.200s", l, err); watch_event(line); }
     else ok++;
   }
   free(text);
+  g_loader_wait = 0;
   snprintf(g_boot.phase, sizeof g_boot.phase, "settling");
   boot_write(&g_boot);
   g_settle_until = time(0) + SETTLE_SECONDS;
@@ -774,16 +941,14 @@ static void safe_boot_status(int fd) {
   int enabled = safe_boot_profile(id, sizeof id);
   boot_read(&g_boot);
   payload_dir(dir, sizeof dir);
-  snprintf(path, sizeof path, "%s/%s", dir, AGENT_FILE);
-  struct stat st;
-  int agent_in_folder = !stat(path, &st) && S_ISREG(st.st_mode);
+  int agent_in_folder = payload_path(dir, agent_name(dir), path, sizeof path) && is_file(path);
   char eid[90], ep[40], es[300];
   json_escape(eid, sizeof eid, id); json_escape(ep, sizeof ep, g_boot.phase); json_escape(es, sizeof es, g_boot.suspect);
-  char body[700];
+  char body[760];
   snprintf(body, sizeof body,
-           "{\"enabled\":%s,\"profile\":\"%s\",\"phase\":\"%s\",\"crashes\":%d,\"suspect\":\"%s\",\"safeMode\":%s,\"agentInFolder\":%s,\"limit\":%d}",
+           "{\"enabled\":%s,\"profile\":\"%s\",\"phase\":\"%s\",\"crashes\":%d,\"suspect\":\"%s\",\"safeMode\":%s,\"agentInFolder\":%s,\"limit\":%d,\"layout\":\"%s\"}",
            enabled ? "true" : "false", eid, ep, g_boot.crashes, es, !strcmp(g_boot.phase, "safe") ? "true" : "false",
-           agent_in_folder ? "true" : "false", SAFE_CRASHES);
+           agent_in_folder ? "true" : "false", SAFE_CRASHES, pldmgr_layout(dir) ? "pldmgr" : "flat");
   reply_json(fd, 200, body);
 }
 
@@ -809,8 +974,22 @@ static int copy_file(const char *from, const char *to) {
   return 0;
 }
 
+// Payload Manager gets its own kind of entry: payloads/local/j13ps-agent/ with a meta.json.
+static void write_local_meta(const char *folder, const char *file, const char *origin) {
+  char mp[700], meta[600];
+  snprintf(mp, sizeof mp, "%s/meta.json", folder);
+  int n = snprintf(meta, sizeof meta, "{\n  \"schema\": 2,\n  \"kind\": \"local\",\n  \"filename\": \"%s\",\n  \"installed_at\": \"%ld\",\n  \"origin\": \"%s\"\n}\n",
+                   file, (long)time(0), origin);
+  write_file_atomic(mp, meta, (size_t)n, 0666);
+}
+
 static int install_self(const char *dir) {
-  char to[600]; snprintf(to, sizeof to, "%s/%s", dir, AGENT_FILE);
+  char to[600], folder[520];
+  if (pldmgr_layout(dir)) {
+    snprintf(folder, sizeof folder, "%s/payloads/%s", dir, AGENT_REF);
+    mkdirs(folder);
+    snprintf(to, sizeof to, "%s/%s", folder, AGENT_FILE);
+  } else snprintf(to, sizeof to, "%s/%s", dir, AGENT_FILE);
   DIR *d = opendir(SANDBOX_ROOT);
   if (!d) return -1;
   struct dirent *e; int rc = -1;
@@ -826,17 +1005,26 @@ static int install_self(const char *dir) {
     rc = copy_file(from, to);
   }
   closedir(d);
+  if (!rc && pldmgr_layout(dir)) write_local_meta(folder, AGENT_FILE, "j13ps");
   return rc;
 }
 
-// Turn J13 boot on: the boot list (a profile, or the current autoload.txt) is
-// kept as profile "j13-boot", autoload.txt becomes just the agent (the old
-// file is kept once as autoload.txt.j13bak).
+// Turn J13 boot on. The boot list (autoload.txt or a profile) is split after its
+// ELF loader line (elfldr): everything up to there stays in autoload.txt, since
+// the agent itself loads through elfldr, followed by the agent; the rest becomes
+// profile "j13-boot", which the agent loads with the journal. A list without an
+// elfldr line keeps only the agent in autoload.txt (an autoloader that loads
+// elfldr itself). Payload Manager always needs the elfldr line. The owner's own
+// autoload.txt is kept once as autoload.txt.j13bak.
+static int loader_line(const char *l) {
+  char low[200]; snprintf(low, sizeof low, "%.199s", l); lower(low);
+  return low[0] != '#' && low[0] != '!' && low[0] != '@' && strstr(low, "elfldr") != 0;
+}
+
 static void safe_boot_enable(int fd, const char *dir, const char *id) {
-  char path[520], al[520], bak[530], prof[520];
-  snprintf(path, sizeof path, "%s/%s", dir, AGENT_FILE);
-  struct stat st;
-  if ((stat(path, &st) || !S_ISREG(st.st_mode)) && install_self(dir)) {
+  char path[700], al[520], bak[530], prof[520];
+  int pl = pldmgr_layout(dir);
+  if (!(payload_path(dir, agent_name(dir), path, sizeof path) && is_file(path)) && install_self(dir)) {
     reply_error(fd, 409, "turn this on while the J13PS app is open on the PS5 (the agent copies j13ps-agent.elf from it into the payload folder)");
     return;
   }
@@ -845,21 +1033,46 @@ static void safe_boot_enable(int fd, const char *dir, const char *id) {
   char src[520];
   if (!strcmp(id, "autoload")) snprintf(src, sizeof src, "%s", al);
   else snprintf(src, sizeof src, "%s/%s.txt", PROFILES_DIR, id);
-  size_t len = 0;
-  char *list = read_file(src, 64 * 1024, &len);
+  char *list = read_file(src, 64 * 1024, 0);
   if (!list) { reply_error(fd, 404, "no such profile"); return; }
   char id_now[40];
   if (!strcmp(id, "autoload") && safe_boot_profile(id_now, sizeof id_now)) { free(list); reply_error(fd, 409, "J13 boot is already on"); return; }
+  // Split after the last line of the leading part that loads elfldr.
+  sbuf_t head = {0}, tail = {0};
+  int split = 0, in_head = 1;
+  for (char *l = list; *l;) {
+    char *nl = strchr(l, '\n');
+    size_t n = nl ? (size_t)(nl - l) : strlen(l);
+    char line[300]; snprintf(line, sizeof line, "%.*s", (int)(n < 299 ? n : 299), l);
+    line[strcspn(line, "\r")] = 0;
+    char *t = line; while (*t == ' ' || *t == '\t') t++;
+    if (!is_agent_line(t) && strncmp(t, "# J13 boot", 10)) {
+      sbuf_t *b = in_head ? &head : &tail;
+      sb_add(b, l, n); sb_str(b, "\n");
+      if (in_head && loader_line(t)) { split = 1; in_head = 0; }
+    }
+    l = nl ? nl + 1 : l + n;
+  }
+  free(list);
+  if (!split) {   // no elfldr line: the whole list is the agent's
+    if (pl) { free(head.p); free(tail.p); reply_error(fd, 409, "the boot list must load elfldr: J13PS Agent loads payloads through it"); return; }
+    sbuf_t t = tail; tail = head; head = t;
+  }
   mkdirs(PROFILES_DIR);
   snprintf(prof, sizeof prof, "%s/j13-boot.txt", PROFILES_DIR);
-  if (strcmp(id, "j13-boot") && write_file_atomic(prof, list, len, 0644)) { free(list); reply_error(fd, 500, "cannot save the boot list"); return; }
-  free(list);
-  if (stat(bak, &st)) {  // keep the owner's own autoload.txt once
+  if (write_file_atomic(prof, tail.p ? tail.p : "", tail.n, 0644)) { free(head.p); free(tail.p); reply_error(fd, 500, "cannot save the boot list"); return; }
+  if (!is_file(bak)) {  // keep the owner's own autoload.txt once
     size_t blen = 0; char *prev = read_file(al, 64 * 1024, &blen);
     if (prev) { write_file_atomic(bak, prev, blen, 0777); free(prev); }
   }
-  const char *only_agent = "# J13 boot: J13PS Agent loads the boot list (profile j13-boot) itself.\n" AGENT_FILE "\n";
-  if (write_file_atomic(al, only_agent, strlen(only_agent), 0777)) { reply_error(fd, 500, "cannot write autoload.txt"); return; }
+  sbuf_t out = {0};
+  sb_str(&out, "# J13 boot: J13PS Agent loads the rest of the boot list (profile j13-boot) itself.\n");
+  if (head.p) sb_add(&out, head.p, head.n);
+  sb_str(&out, agent_name(dir)); sb_str(&out, "\n");
+  free(head.p); free(tail.p);
+  int rc = out.bad || write_file_atomic(al, out.p, out.n, 0777);
+  free(out.p);
+  if (rc) { reply_error(fd, 500, "cannot write autoload.txt"); return; }
   write_file_atomic(SAFEBOOT_PATH, "j13-boot\n", 9, 0644);
   memset(&g_boot, 0, sizeof g_boot);
   snprintf(g_boot.phase, sizeof g_boot.phase, "done");
@@ -867,8 +1080,9 @@ static void safe_boot_enable(int fd, const char *dir, const char *id) {
   reply_json(fd, 200, "{\"ok\":true,\"profile\":\"j13-boot\"}");
 }
 
-// Turn J13 boot off: autoload.txt gets the boot list back (minus the agent
-// line), so the autoloader loads exactly what J13 boot was loading.
+// Turn J13 boot off: autoload.txt keeps its leading part (minus the agent and
+// the J13 note) and gets the rest of the boot list back, so the autoloader loads
+// exactly what J13 boot was loading.
 static void safe_boot_disable(int fd, const char *dir) {
   char id[40], prof[520], al[520];
   if (!safe_boot_profile(id, sizeof id)) { reply_json(fd, 200, "{\"ok\":true}"); return; }
@@ -877,8 +1091,23 @@ static void safe_boot_disable(int fd, const char *dir) {
   size_t len = 0;
   char *list = read_file(prof, 64 * 1024, &len);
   if (!list) { reply_error(fd, 500, "the boot list is missing; autoload.txt was left as it is"); return; }
-  if (write_file_atomic(al, list, len, 0777)) { free(list); reply_error(fd, 500, "cannot write autoload.txt"); return; }
+  sbuf_t out = {0};
+  char *cur = read_file(al, 64 * 1024, 0);
+  for (char *l = cur; l && *l;) {
+    char *nl = strchr(l, '\n');
+    size_t n = nl ? (size_t)(nl - l) : strlen(l);
+    char line[300]; snprintf(line, sizeof line, "%.*s", (int)(n < 299 ? n : 299), l);
+    line[strcspn(line, "\r")] = 0;
+    char *t = line; while (*t == ' ' || *t == '\t') t++;
+    if (!is_agent_line(t) && strncmp(t, "# J13 boot", 10)) { sb_add(&out, l, n); sb_str(&out, "\n"); }
+    l = nl ? nl + 1 : l + n;
+  }
+  free(cur);
+  sb_add(&out, list, len);
   free(list);
+  int rc = out.bad || write_file_atomic(al, out.p ? out.p : "", out.n, 0777);
+  free(out.p);
+  if (rc) { reply_error(fd, 500, "cannot write autoload.txt"); return; }
   unlink(SAFEBOOT_PATH);
   reply_json(fd, 200, "{\"ok\":true}");
 }
@@ -887,8 +1116,8 @@ static void safe_boot_disable(int fd, const char *dir) {
 // "<name>.old" is the copy an update kept. Rolling back swaps the two, so a second
 // rollback returns to the newer file.
 static int rollback(const char *dir, const char *name, char *err, size_t errcap) {
-  char cur[512], old[520], tmp[530];
-  snprintf(cur, sizeof cur, "%s/%s", dir, name);
+  char cur[700], old[720], tmp[730];
+  if (!payload_path(dir, name, cur, sizeof cur)) { snprintf(err, errcap, "no such payload"); return 404; }
   snprintf(old, sizeof old, "%s.old", cur);
   snprintf(tmp, sizeof tmp, "%s.swap", cur);
   struct stat st;
@@ -944,7 +1173,7 @@ static void watch_reload_config(void) {
       char *flag = strstr(line, " notify");
       int notify_only = flag != 0;
       if (flag) *flag = 0;
-      if (!valid_name(line)) continue;
+      if (!valid_name(line) && !valid_ref(line)) continue;
       memset(&next[n], 0, sizeof next[n]);
       snprintf(next[n].name, sizeof next[n].name, "%s", line);
       next[n].notify_only = notify_only;
@@ -970,12 +1199,14 @@ static void watch_tick(void) {
   if (!g_nwatch) return;
   char dir[256]; payload_dir(dir, sizeof dir);
   static proc_t procs[2048];
-  int n = list_procs(procs, 2048);
+  int n = list_procs(procs, 2048), ne = 0;
+  pentry_t *ents = payload_entries(dir, &ne);
+  if (!ents) return;
   for (int w = 0; w < g_nwatch; w++) {
     int running = 0, running_pid = 0;
     for (int i = 0; i < n && !running; i++) {
       char file[256];
-      if (payload_for(procs[i].name, dir, file, sizeof file) && !strcmp(file, g_watch[w].name)) { running = 1; running_pid = procs[i].pid; }
+      if (payload_for(procs[i].name, ents, ne, file, sizeof file) && !strcmp(file, g_watch[w].name)) { running = 1; running_pid = procs[i].pid; }
     }
     if (running) {
       int lingering = 0;
@@ -998,12 +1229,13 @@ static void watch_tick(void) {
     if (now - g_watch[w].window > 3600) { g_watch[w].window = now; g_watch[w].reloads = 0; }
     if (g_watch[w].reloads >= 3) { snprintf(line, sizeof line, "stopped %.200s (not reloaded: 3 reloads this hour)", g_watch[w].name); watch_event(line); continue; }
     g_watch[w].reloads++;
-    char path[512], err[200];
-    snprintf(path, sizeof path, "%.255s/%.200s", dir, g_watch[w].name);
-    if (load_payload(path, err, sizeof err)) snprintf(line, sizeof line, "stopped %.200s, reload failed: %.200s", g_watch[w].name, err);
+    char path[700], err[200];
+    if (!payload_path(dir, g_watch[w].name, path, sizeof path)) snprintf(line, sizeof line, "stopped %.200s, reload failed: no such payload", g_watch[w].name);
+    else if (load_payload(path, err, sizeof err)) snprintf(line, sizeof line, "stopped %.200s, reload failed: %.200s", g_watch[w].name, err);
     else snprintf(line, sizeof line, "stopped %.200s, reloaded", g_watch[w].name);
     watch_event(line);
   }
+  free(ents);
 }
 
 // ---------------------------------------------------------------- request handling
@@ -1031,12 +1263,26 @@ static char *read_body(int fd, request_t *rq, size_t max, int *status) {
   return buf;
 }
 
+// Flat folder: <dir>/<name>. Payload Manager: payloads/local/<name without
+// extension>/<name> with a meta.json (repo folders belong to Payload Manager).
 static void handle_upload(int fd, request_t *rq, const char *name) {
   if (rq->length <= 0 || rq->length > MAX_UPLOAD) { reply_error(fd, 413, "payload size must be 1 byte to 64 MB"); return; }
-  char dir[256], path[512], part[520];
+  char dir[256], path[700], part[720], folder[520] = "", ref[200] = "", prevfile[160] = "";
   payload_dir(dir, sizeof dir);
-  mkdirs(dir);
-  snprintf(path, sizeof path, "%s/%s", dir, name);
+  int pl = pldmgr_layout(dir);
+  if (pl) {
+    char stem[160]; snprintf(stem, sizeof stem, "%s", name);
+    char *dot = strrchr(stem, '.'); if (dot) *dot = 0;
+    snprintf(ref, sizeof ref, "local/%s", stem);
+    if (!valid_ref(ref)) { reply_error(fd, 400, "invalid payload name"); return; }
+    snprintf(folder, sizeof folder, "%s/payloads/%s", dir, ref);
+    mkdirs(folder);
+    folder_payload(folder, prevfile, sizeof prevfile);
+    snprintf(path, sizeof path, "%s/%s", folder, name);
+  } else {
+    mkdirs(dir);
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+  }
   snprintf(part, sizeof part, "%s.part", path);
   int out = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0777);
   if (out < 0) { reply_error(fd, 500, "cannot write to the payload folder"); return; }
@@ -1057,13 +1303,17 @@ static void handle_upload(int fd, request_t *rq, const char *name) {
     if (!elf_magic_ok(head, hn)) { unlink(part); reply_error(fd, 422, "not an ELF file (damaged download?)"); return; }
   }
   // An update keeps the replaced file once as "<name>.old" (one tap rolls back).
-  struct stat prev; char old[530];
+  // In a Payload Manager folder the replaced file may have had another name.
+  char old[730], prevpath[700];
   snprintf(old, sizeof old, "%s.old", path);
-  if (!stat(path, &prev) && S_ISREG(prev.st_mode)) { unlink(old); rename(path, old); }
+  if (pl && prevfile[0] && strcmp(prevfile, name)) snprintf(prevpath, sizeof prevpath, "%s/%s", folder, prevfile);
+  else snprintf(prevpath, sizeof prevpath, "%s", path);
+  if (is_file(prevpath)) { unlink(old); rename(prevpath, old); }
   if (rename(part, path)) { unlink(part); reply_error(fd, 500, "upload incomplete"); return; }
   chmod(path, 0777);
-  char body[256], esc[200];
-  json_escape(esc, sizeof esc, name);
+  if (pl) write_local_meta(folder, name, "j13ps");
+  char body[400], esc[300];
+  json_escape(esc, sizeof esc, pl ? ref : name);
   snprintf(body, sizeof body, "{\"ok\":true,\"name\":\"%s\",\"size\":%ld}", esc, rq->length);
   reply_json(fd, 200, body);
 }
@@ -1078,19 +1328,6 @@ static void handle_upload(int fd, request_t *rq, const char *name) {
 // Restore writes only whitelisted names, keeps the current state first as
 // backups/pre-restore-<time>.txt, and reports payloads the lists name but the
 // folder lacks (to reinstall from the store).
-typedef struct { char *p; size_t n, cap; int bad; } sbuf_t;
-static void sb_add(sbuf_t *b, const char *s, size_t n) {
-  if (b->bad) return;
-  if (b->n + n + 1 > b->cap) {
-    size_t cap = b->cap ? b->cap * 2 : 16384;
-    while (cap < b->n + n + 1) cap *= 2;
-    char *np = realloc(b->p, cap);
-    if (!np) { b->bad = 1; return; }
-    b->p = np; b->cap = cap;
-  }
-  memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
-}
-static void sb_str(sbuf_t *b, const char *s) { sb_add(b, s, strlen(s)); }
 
 static void backup_section(sbuf_t *b, const char *name, const char *path) {
   size_t len = 0;
@@ -1212,10 +1449,9 @@ static void handle_restore(int fd, request_t *rq) {
     for (char *l = strtok_r(text, "\n", &sv); l; l = strtok_r(0, "\n", &sv)) {
       while (*l == ' ' || *l == '\t') l++;
       l[strcspn(l, "\r")] = 0;
-      if (!l[0] || l[0] == '#' || l[0] == '@' || l[0] == '!' || !valid_name(l)) continue;
-      char fp[800]; struct stat st;
-      snprintf(fp, sizeof fp, "%s/%s", dir, l);
-      if (!stat(fp, &st)) continue;
+      if (!l[0] || l[0] == '#' || l[0] == '@' || l[0] == '!' || !valid_payload_name(dir, l) || is_agent_line(l)) continue;
+      char fp[800];
+      if (payload_path(dir, l, fp, sizeof fp) && is_file(fp)) continue;
       int dup = 0; for (int i = 0; i < nseen; i++) if (!strcmp(seen[i], l)) dup = 1;
       if (dup || nseen >= 64 || o + 300 > sizeof out) continue;
       snprintf(seen[nseen++], 128, "%.127s", l);
@@ -1267,8 +1503,8 @@ static void handle(int fd, int local) {
     char *device = read_file(HB_DIR "/device.json", 4096, 0);   // written by the J13PS app: {"firmware":"13.60"}
     if (device) { json_string_after(device, "firmware", fw, sizeof fw); free(device); }
     json_escape(efw, sizeof efw, fw);
-    snprintf(body, sizeof body, "{\"app\":\"j13ps-agent\",\"version\":\"%s\",\"port\":%d,\"address\":\"%s\",\"dir\":\"%s\",\"firmware\":\"%s\",\"paired\":%s,\"local\":%s}",
-      AGENT_VERSION, g_port, g_ip, esc, efw, authorized ? "true" : "false", local ? "true" : "false");
+    snprintf(body, sizeof body, "{\"app\":\"j13ps-agent\",\"version\":\"%s\",\"port\":%d,\"address\":\"%s\",\"dir\":\"%s\",\"layout\":\"%s\",\"firmware\":\"%s\",\"paired\":%s,\"local\":%s}",
+      AGENT_VERSION, g_port, g_ip, esc, pldmgr_layout(dir) ? "pldmgr" : "flat", efw, authorized ? "true" : "false", local ? "true" : "false");
     reply_json(fd, 200, body);
     return;
   }
@@ -1303,22 +1539,34 @@ static void handle(int fd, int local) {
   if (!strcmp(rq.path, "/api/payloads")) {
     if (!strcmp(rq.method, "GET")) { list_payloads(fd); return; }
     char name[160];
-    if (!query_param(rq.query, "name", name, sizeof name) || !valid_name(name)) { reply_error(fd, 400, "missing or invalid ?name="); return; }
-    if (!strcmp(rq.method, "PUT")) { handle_upload(fd, &rq, name); return; }
+    if (!query_param(rq.query, "name", name, sizeof name)) { reply_error(fd, 400, "missing or invalid ?name="); return; }
+    // Uploads are named by file; everything else by payload name.
+    if (!strcmp(rq.method, "PUT")) {
+      if (!valid_name(name)) { reply_error(fd, 400, "missing or invalid ?name="); return; }
+      handle_upload(fd, &rq, name); return;
+    }
     if (!strcmp(rq.method, "DELETE")) {
-      char path[512]; snprintf(path, sizeof path, "%s/%s", dir, name);
-      if (unlink(path)) { reply_error(fd, 404, "no such payload"); return; }
+      if (!valid_payload_name(dir, name)) { reply_error(fd, 400, "missing or invalid ?name="); return; }
+      if (pldmgr_layout(dir) && strncmp(name, "local/", 6)) { reply_error(fd, 403, "repository payloads are removed in Payload Manager"); return; }
+      char path[700];
+      if (!payload_path(dir, name, path, sizeof path) || unlink(path)) { reply_error(fd, 404, "no such payload"); return; }
+      if (pldmgr_layout(dir)) {   // the folder's own files, then the folder if nothing else is left
+        char f[720], folder[600];
+        snprintf(f, sizeof f, "%s.old", path); unlink(f);
+        snprintf(folder, sizeof folder, "%s/payloads/%s", dir, name);
+        snprintf(f, sizeof f, "%s/meta.json", folder); unlink(f);
+        rmdir(folder);
+      }
       reply_json(fd, 200, "{\"ok\":true}");
       return;
     }
   }
 
   if (!strcmp(rq.path, "/api/load") && !strcmp(rq.method, "POST")) {
-    char name[160], path[512], err[200];
-    if (!query_param(rq.query, "name", name, sizeof name) || !valid_name(name)) { reply_error(fd, 400, "missing or invalid ?name="); return; }
-    const char *dot = strrchr(name, '.');
-    if (!strcasecmp(dot, ".lua")) { reply_error(fd, 400, "Lua payloads load through the Lua loader, not the ELF loader"); return; }
-    snprintf(path, sizeof path, "%s/%s", dir, name);
+    char name[160], path[700], err[200];
+    if (!query_param(rq.query, "name", name, sizeof name) || !valid_payload_name(dir, name)) { reply_error(fd, 400, "missing or invalid ?name="); return; }
+    if (!payload_path(dir, name, path, sizeof path)) { reply_error(fd, 404, "no such payload"); return; }
+    if (is_lua(path)) { reply_error(fd, 400, "Lua payloads load through the Lua loader, not the ELF loader"); return; }
     if (load_payload(path, err, sizeof err)) { reply_error(fd, 502, err); return; }
     reply_json(fd, 200, "{\"ok\":true}");
     return;
@@ -1379,7 +1627,7 @@ static void handle(int fd, int local) {
 
   if (!strcmp(rq.path, "/api/rollback") && !strcmp(rq.method, "POST")) {
     char name[160], err[200];
-    if (!query_param(rq.query, "name", name, sizeof name) || !valid_name(name)) { reply_error(fd, 400, "missing or invalid ?name="); return; }
+    if (!query_param(rq.query, "name", name, sizeof name) || !valid_payload_name(dir, name)) { reply_error(fd, 400, "missing or invalid ?name="); return; }
     int status = rollback(dir, name, err, sizeof err);
     if (status != 200) { reply_error(fd, status, err); return; }
     reply_json(fd, 200, "{\"ok\":true}");

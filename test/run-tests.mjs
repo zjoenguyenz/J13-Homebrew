@@ -7,7 +7,7 @@ import {trimRelease, createGitHub, RELEASE_SCHEMA} from '../state/github.js';
 import {createStore} from '../state/store.js';
 import {parseFeed, repoOf, normalizeCategory, fwNumber, parseFirmwareRange, compatibility} from '../state/feeds.js';
 import {parseAutoload, serializeAutoload, autoloadOrder, addToAutoload, removeFromAutoload, moveInAutoload} from '../state/autoload.js';
-import {createLibrary, validPayloadName} from '../state/library.js';
+import {createLibrary, validPayloadName, validRef, resolvePayloadDir, PLDMGR_DIR} from '../state/library.js';
 import {installWidgets, widgetList} from '../state/widgets.js';
 
 let passed = 0;
@@ -430,6 +430,61 @@ await test('payload job records the version and can load after download', async 
   assert.deepEqual(loaded, ['ftpsrv-ps5.elf']);
   assert.match(store.jobs()[0].message, /and loaded/);
   assert.equal(lib.versions()['ftpsrv-ps5.elf'].version, store.entry('ftpsrv').release.tag);
+});
+
+// ---------------- Payload Manager (itsPLK) layout ----------------
+function pldmgrFs() {
+  const fs = fakeFs();
+  const P = '/data/pldmgr/payloads';
+  fs.mkdir(`${P}/local/kstuff-ng`); fs.mkdir(`${P}/repo/elfldr@e8`); fs.mkdir(`${P}/repo/multi@e8`);
+  fs.writeFile(`${P}/local/kstuff-ng/kstuff-ng-1.0.2.elf`, 'K');
+  fs.writeFile(`${P}/local/kstuff-ng/meta.json`, '{"schema":2,"kind":"local","filename":"kstuff-ng-1.0.2.elf"}');
+  fs.writeFile(`${P}/repo/elfldr@e8/elfldr_v0.28.elf`, 'E');
+  fs.writeFile(`${P}/repo/elfldr@e8/meta.json`, '{"schema":2,"kind":"repo","filename":"elfldr_v0.28.elf","name":"elfldr","version":"v0.28"}');
+  fs.writeFile(`${P}/repo/multi@e8/a.elf`, 'A'); fs.writeFile(`${P}/repo/multi@e8/b.elf`, 'B');
+  fs.writeFile('/data/pldmgr/autoload.txt', 'local/kstuff-ng\n!1000\nrepo/elfldr@e8\n');
+  return fs;
+}
+
+await test('Payload Manager: folder names, meta.json files, the default folder gives way', () => {
+  const fs = pldmgrFs();
+  assert.equal(resolvePayloadDir(fs, '/data/ps5_autoloader', '/data/ps5_autoloader'), PLDMGR_DIR);
+  assert.equal(resolvePayloadDir(fs, '/data/payloads', '/data/ps5_autoloader'), '/data/payloads');
+  assert.equal(resolvePayloadDir(fakeFs(), '/data/ps5_autoloader', '/data/ps5_autoloader'), '/data/ps5_autoloader');
+  assert.ok(validRef('repo/elfldr@e8cce5d1')); assert.ok(!validRef('local/../x')); assert.ok(!validRef('kstuff.elf'));
+  const lib = createLibrary({FileSystem: fs, payloadDir: () => PLDMGR_DIR});
+  const items = lib.list();
+  assert.deepEqual(items.map(item => item.name), ['local/kstuff-ng', 'repo/elfldr@e8']);   // multi@e8 is ambiguous
+  assert.equal(items[0].file, 'kstuff-ng-1.0.2.elf'); assert.equal(items[0].autoload, 1);
+  assert.equal(items[1].version, 'v0.28'); assert.equal(items[1].title, 'elfldr'); assert.equal(items[1].kind, 'repo');
+  assert.deepEqual(lib.missing(), []);
+  assert.throws(() => lib.remove('repo/elfldr@e8'), /Payload Manager/);
+  lib.remove('local/kstuff-ng');
+  assert.ok(!fs.exists('/data/pldmgr/payloads/local/kstuff-ng'));
+  assert.equal(fs.readFile('/data/pldmgr/autoload.txt'), '!1000\nrepo/elfldr@e8\n');   // the wait belongs to the next payload
+});
+
+await test('Payload Manager: a store download gets its own local folder with meta.json', async () => {
+  const fs = pldmgrFs();
+  const loaded = [];
+  const lib = createLibrary({FileSystem: fs, payloadDir: () => resolvePayloadDir(fs, '/data/ps5_autoloader', '/data/ps5_autoloader')});
+  const http = fakeHttp(githubRoutes(releasesFor));
+  const store = createStore({FileSystem: fs, http, library: lib, agent: {load: async name => loaded.push(name)},
+    Downloads: {enqueue: o => { fs.writeFile(o.destination, 'E'); return task({}); }}, Packages: {}, Archives: {}, sleep: async () => {}});
+  await store.refresh({force: true});
+  store.enqueue('ftpsrv', null, {loadAfter: true});
+  await until(() => store.jobs()[0].state === 'done');
+  const folder = '/data/pldmgr/payloads/local/ftpsrv-ps5';
+  assert.equal(fs.readFile(`${folder}/ftpsrv-ps5.elf`), 'E');
+  assert.equal(JSON.parse(fs.readFile(`${folder}/meta.json`)).filename, 'ftpsrv-ps5.elf');
+  assert.deepEqual(loaded, ['local/ftpsrv-ps5']);
+  assert.equal(lib.versions()['local/ftpsrv-ps5'].version, store.entry('ftpsrv').release.tag);
+  assert.ok(!fs.exists('/data/ps5_autoloader/ftpsrv-ps5.elf'));
+  store.enqueue('ftpsrv', null, {});
+  await until(() => store.jobs().filter(job => job.state === 'done').length === 2);
+  assert.ok(fs.exists(`${folder}/ftpsrv-ps5.elf.old`));
+  lib.rollback('local/ftpsrv-ps5');
+  assert.ok(lib.list().find(item => item.name === 'local/ftpsrv-ps5').hasOld);
 });
 
 // ---------------- firmware ----------------
