@@ -64,7 +64,10 @@ check "unknown token refused" "$(curl -s -o /dev/null -w '%{http_code}' -H 'Auth
 check "remote cannot quit" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST $R/api/quit)" 403
 
 # ---- running payloads and Stop (payloads only)
-cp "$(command -v sleep)" /tmp/sleepy.elf; cp "$(command -v sleep)" /tmp/elfldr.elf; cp "$(command -v sleep)" /tmp/notpayload
+# Stand-in payload processes: a tiny sleeper under three names (copying `sleep` does not
+# work where coreutils is one multi-call binary).
+printf '#include <stdlib.h>\n#include <unistd.h>\nint main(int c, char **v) { sleep(c > 1 ? atoi(v[1]) : 60); return 0; }\n' > /tmp/sleeper.c
+cc -o /tmp/sleepy.elf /tmp/sleeper.c && cp /tmp/sleepy.elf /tmp/elfldr.elf && cp /tmp/sleepy.elf /tmp/notpayload
 printf 'x' > /tmp/agentroot/ps5_autoloader/sleepy.elf; printf 'x' > /tmp/agentroot/ps5_autoloader/elfldr.elf
 /tmp/sleepy.elf 60 & SP=$!; /tmp/elfldr.elf 60 & EP=$!; /tmp/notpayload 60 & NP=$!
 sleep 0.3
