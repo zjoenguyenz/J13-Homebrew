@@ -17,7 +17,7 @@
     });
   }
 
-  var GAP = 8;
+  var GAP = 8, ICON = 48;
   var styles = wh.StyleSheet.create({
     grid: { flexDirection: 'row', flexWrap: 'wrap' },
     card: { borderRadius: 12, borderWidth: 2, borderColor: 'transparent', padding: 8, backgroundColor: 'rgba(255,255,255,0.08)' },
@@ -33,6 +33,30 @@
     var s2 = React.useState(0), top = s2[0], setTop = s2[1];
     var s3 = React.useState(null), pick = s3[0], setPick = s3[1];
     var mounted = React.useRef(true);
+    var s4 = React.useState({}), art = s4[0], setArt = s4[1];
+    var s5 = React.useState(false), ready = s5[0], setReady = s5[1];
+    var editing = !!props.editing;
+
+    // Icons: never in edit mode, and only once the tile has been mounted for a second.
+    React.useEffect(function () {
+      if (editing) { setReady(false); return; }
+      var tm = setTimeout(function () { setReady(true); }, 1200);
+      return function () { clearTimeout(tm); };
+    }, [editing]);
+
+    // Each app's icon0.png, copied next to the widgets by J13PS Agent (once per app).
+    React.useEffect(function () {
+      if (!apps || !apps.length || !hubVisible) return;
+      var live = true;
+      apps.forEach(function (a) {
+        if (art[a.titleId]) return;
+        getJSON('/api/art?title=' + a.titleId, 4000).then(function (j) {
+          if (!live || !j || !j.url) return;
+          setArt(function (o) { var n = {}; for (var k in o) n[k] = o[k]; n[a.titleId] = j.url; return n; });
+        }, function () {});
+      });
+      return function () { live = false; };
+    }, [apps && apps.map(function (a) { return a.titleId; }).join(','), hubVisible]);
 
     React.useEffect(function () {
       mounted.current = true;
@@ -51,7 +75,7 @@
     var W = props.width || 504, H = props.height || 328;
     var cols = (+((props.settings || {}).columns) || 2) * (W > 600 ? 2 : 1);
     var avail = H - 64 - 16;
-    var rows = Math.max(1, Math.floor((avail + GAP) / (64 + GAP)));
+    var rows = Math.max(1, Math.floor((avail + GAP) / (68 + GAP)));
     var cw = Math.floor((W - 32 - GAP * (cols - 1)) / cols), chh = Math.floor((avail - GAP * (rows - 1)) / rows);
 
     var body, range = null;
@@ -77,8 +101,16 @@
           style: [styles.card, { width: cw, height: chh, marginRight: j % cols === cols - 1 ? 0 : GAP, marginBottom: GAP }],
           focusedStyle: styles.cardFocus
         }, [
-          ce(Label, { key: 'n', style: styles.name, numberOfLines: chh >= 80 ? 2 : 1 }, a.name),
-          ce(Label, { key: 'i', style: styles.id, numberOfLines: 1 }, a.titleId)
+          ce(View, { key: 'r', style: { flexDirection: 'row', alignItems: 'center', flex: 1 } }, [
+            ce(View, { key: 'ic', style: { width: ICON, height: ICON, borderRadius: 10, marginRight: 10, backgroundColor: '#2A3A5C', alignItems: 'center', justifyContent: 'center' } },
+              art[a.titleId] && ready
+                ? ce(wh.Image, { source: { uri: art[a.titleId] }, style: { width: ICON, height: ICON, borderRadius: 10 } })
+                : ce(Label, { style: { fontSize: F.Size4XSmall, opacity: 0.5 } }, (a.name || '?').charAt(0).toUpperCase())),
+            ce(View, { key: 'tx', style: { flex: 1 } }, [
+              ce(Label, { key: 'n', style: styles.name, numberOfLines: chh >= 80 ? 2 : 1 }, a.name),
+              ce(Label, { key: 'i', style: styles.id, numberOfLines: 1 }, a.titleId)
+            ])
+          ])
         ]);
       }));
     }

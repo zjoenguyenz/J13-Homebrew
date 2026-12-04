@@ -1,7 +1,7 @@
 {
   "id": "j13.nowplaying",
   "title": "J13 Now Playing",
-  "description": "The game running now, and the last one you played. X starts the last game again.",
+  "description": "The game running now with its cover, and your recently played games. X plays, Square picks the next. Works offline.",
   "iconId": "game",
-  "size": 1
+  "size": 2
 }

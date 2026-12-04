@@ -1,7 +1,7 @@
 #!/bin/bash
 # HTTP test of J13PS Agent on Linux (built with AGENT_ROOT=/tmp/agentroot, LOADER_PORT=19021).
 #   gcc -c -O2 -w -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -o /tmp/sqlite3.o native/agent/sqlite/sqlite3.c
-#   gcc -std=gnu11 -DAGENT_ROOT='"/tmp/agentroot"' -DLOADER_PORT=19021 -DWATCH_SECONDS=1 -DSETTLE_SECONDS=6 -DBOOT_WINDOW_SECONDS=1000000000 -DSANDBOX_ROOT='"/tmp/agentroot/sandbox"' -DWH_APPDB='"/tmp/agentroot/app.db"' -o /tmp/j13ps-agent native/agent/j13ps-agent.c /tmp/sqlite3.o -lm
+#   gcc -std=gnu11 -DAGENT_ROOT='"/tmp/agentroot"' -DLOADER_PORT=19021 -DWATCH_SECONDS=1 -DSETTLE_SECONDS=6 -DBOOT_WINDOW_SECONDS=1000000000 -DSANDBOX_ROOT='"/tmp/agentroot/sandbox"' -DWH_APPDB='"/tmp/agentroot/app.db"' -DAPPMETA_ROOT='"/tmp/agentroot/appmeta"' -o /tmp/j13ps-agent native/agent/j13ps-agent.c /tmp/sqlite3.o -lm
 set -u
 AGENT=${AGENT:-/tmp/j13ps-agent}
 fail=0
@@ -317,6 +317,19 @@ python3 -c "import sqlite3;c=sqlite3.connect('/tmp/agentroot/app.db');c.execute(
 check "welcome hub: refused where the console has no hub entry" "$(curl -s -o /dev/null -w '%{http_code}' -X POST $L/api/welcome-hub)" 409
 rm -f /tmp/agentroot/app.db
 contains "welcome hub: no app.db is reported, not an error page" "$(curl -s $L/api/welcome-hub)" '"readable":false'
+quit_agent
+
+# ---- game art for the Hub widgets (built with APPMETA_ROOT=/tmp/agentroot/appmeta)
+mkdir -p /tmp/agentroot/appmeta/PPSA28997 /tmp/agentroot/homebrew/PPSA99421/sce_sys
+printf '\x89PNGgame' > /tmp/agentroot/appmeta/PPSA28997/icon0.png
+printf '{"localizedParameters":{"en-US":{"titleName":"God of War Sons of Sparta"}}}' > /tmp/agentroot/appmeta/PPSA28997/param.json
+printf '\x89PNGhb' > /tmp/agentroot/homebrew/PPSA99421/sce_sys/icon0.png
+printf 'AGENT1\n8891\n' | "$AGENT" > /dev/null 2>&1 & sleep 0.5
+contains "art: a game's icon" "$(curl -s "$L/api/art?title=PPSA28997")" '"name":"God of War Sons of Sparta","url":"http://127.0.0.1:8098/j13.nowplaying/art-PPSA28997.png"'
+check "art: copied for the bridge" "$(cat /tmp/agentroot/wh-widgets/j13.nowplaying/art-PPSA28997.png | tail -c 4)" 'game'
+contains "art: a homebrew app's icon" "$(curl -s "$L/api/art?title=PPSA99421")" 'art-PPSA99421.png'
+check "art: unknown title" "$(curl -s -o /dev/null -w '%{http_code}' "$L/api/art?title=PPSA00000")" 404
+check "art: bad title" "$(curl -s -o /dev/null -w '%{http_code}' "$L/api/art?title=../../x")" 400
 quit_agent
 
 kill $LOADER 2>/dev/null

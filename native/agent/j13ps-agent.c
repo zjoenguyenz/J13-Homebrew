@@ -53,7 +53,7 @@
 #ifndef LOADER_PORT
 #define LOADER_PORT 9021
 #endif
-#define AGENT_VERSION "0.6.0"
+#define AGENT_VERSION "0.6.1"
 #define DEFAULT_PORT 8891
 #define HB_DIR AGENT_ROOT "/j13ps-hb"
 #define DEFAULT_PAYLOAD_DIR AGENT_ROOT "/ps5_autoloader"
@@ -1257,6 +1257,76 @@ static void watch_tick(void) {
   free(ents);
 }
 
+// ---------------------------------------------------------------- game art for the Hub widgets
+// The Welcome Hub loads images only from Welcome Hub Bridge (127.0.0.1:8098), flat in a
+// widget's folder, .png up to 1 MB. /api/art copies a title's icon0.png (installed games:
+// /user/appmeta/<id>/, homebrew: /data/homebrew/<id>/sce_sys/) into
+// /data/wh-widgets/j13.nowplaying/art-<id>.png once, and answers its URL and name.
+#ifndef APPMETA_ROOT
+#define APPMETA_ROOT "/user/appmeta"
+#endif
+#define ART_DIR AGENT_ROOT "/wh-widgets/j13.nowplaying"
+#define ART_MAX (1024 * 1024)
+#define ART_KEEP 48
+
+static int valid_title(const char *t) {
+  if (strlen(t) != 9) return 0;
+  for (int i = 0; i < 4; i++) if (t[i] < 'A' || t[i] > 'Z') return 0;
+  for (int i = 4; i < 9; i++) if (t[i] < '0' || t[i] > '9') return 0;
+  return 1;
+}
+
+// Keeps the newest ART_KEEP art files.
+static void art_prune(void) {
+  DIR *d = opendir(ART_DIR);
+  if (!d) return;
+  char names[256][24]; time_t when[256]; int n = 0;
+  struct dirent *e;
+  while ((e = readdir(d)) && n < 256) {
+    if (strncmp(e->d_name, "art-", 4) || strlen(e->d_name) >= 24) continue;
+    char p[300]; struct stat st;
+    snprintf(p, sizeof p, "%s/%s", ART_DIR, e->d_name);
+    if (stat(p, &st)) continue;
+    snprintf(names[n], 24, "%s", e->d_name); when[n++] = st.st_mtime;
+  }
+  closedir(d);
+  while (n > ART_KEEP) {
+    int oldest = 0;
+    for (int i = 1; i < n; i++) if (when[i] < when[oldest]) oldest = i;
+    char p[300]; snprintf(p, sizeof p, "%s/%s", ART_DIR, names[oldest]); unlink(p);
+    names[oldest][0] = 0; when[oldest] = when[n - 1]; memcpy(names[oldest], names[n - 1], 24); n--;
+  }
+}
+
+static void game_art(int fd, const char *title) {
+  if (!valid_title(title)) { reply_error(fd, 400, "missing or invalid ?title="); return; }
+  char src[200] = "", meta[200] = "", dst[300], name[160] = "";
+  const char *roots[2][2] = {{APPMETA_ROOT, ""}, {HOMEBREW_DIR, "/sce_sys"}};
+  struct stat st;
+  for (int i = 0; i < 2 && !src[0]; i++) {
+    char p[200]; snprintf(p, sizeof p, "%s/%s%s/icon0.png", roots[i][0], title, roots[i][1]);
+    if (!stat(p, &st) && S_ISREG(st.st_mode)) {
+      snprintf(src, sizeof src, "%s", p);
+      snprintf(meta, sizeof meta, "%s/%s%s/param.json", roots[i][0], title, roots[i][1]);
+    }
+  }
+  if (!src[0]) { reply_error(fd, 404, "no icon0.png for this title"); return; }
+  if (st.st_size <= 0 || st.st_size > ART_MAX) { reply_error(fd, 413, "the title's icon is over 1 MB"); return; }
+  char *param = read_file(meta, 256 * 1024, 0);
+  if (param) { json_string_after(param, "titleName", name, sizeof name); free(param); }
+  snprintf(dst, sizeof dst, "%s/art-%s.png", ART_DIR, title);
+  struct stat ds;
+  if (stat(dst, &ds) || ds.st_size != st.st_size) {
+    mkdirs(ART_DIR);
+    if (copy_file(src, dst)) { reply_error(fd, 500, "cannot copy the icon"); return; }
+    art_prune();
+  }
+  char en[340], body[600];
+  json_escape(en, sizeof en, name);
+  snprintf(body, sizeof body, "{\"titleId\":\"%s\",\"name\":\"%s\",\"url\":\"http://127.0.0.1:8098/j13.nowplaying/art-%s.png\"}", title, en, title);
+  reply_json(fd, 200, body);
+}
+
 // ---------------------------------------------------------------- Welcome Hub
 // The Welcome Hub (NPXS40063) shows when its row in every tbl_iconinfo_<user>
 // table of the shell's app.db has visible = 1 (what WelcomeHubActivator sets).
@@ -1749,6 +1819,13 @@ static void handle(int fd, int local) {
     return;
   }
   if (!strcmp(rq.path, "/api/restore") && !strcmp(rq.method, "POST")) { handle_restore(fd, &rq); return; }
+
+  if (!strcmp(rq.path, "/api/art") && !strcmp(rq.method, "GET")) {
+    char title[16] = "";
+    query_param(rq.query, "title", title, sizeof title);
+    game_art(fd, title);
+    return;
+  }
 
   if (!strcmp(rq.path, "/api/welcome-hub")) {
     if (!strcmp(rq.method, "GET")) { welcome_hub_status(fd); return; }
