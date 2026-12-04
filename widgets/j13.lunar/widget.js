@@ -104,9 +104,15 @@
     return out;
   }
 
-  // Today's date in Vietnam (UTC+7), whatever zone the console is set to.
-  function vnNow() {
-    var d = new Date(Date.now() + TZ * 3600000);
+  // ---- time: the weather place's own zone (Open-Meteo's utc_offset_seconds, DST included),
+  // else the zone chosen in settings (console clock, or Vietnam).
+  function nowIn(offsetSec) {
+    var d;
+    if (offsetSec === null || offsetSec === undefined) {
+      d = new Date();
+      return { d: d.getDate(), m: d.getMonth() + 1, y: d.getFullYear(), dow: d.getDay(), h: d.getHours(), min: d.getMinutes() };
+    }
+    d = new Date(Date.now() + offsetSec * 1000);
     return { d: d.getUTCDate(), m: d.getUTCMonth() + 1, y: d.getUTCFullYear(), dow: d.getUTCDay(), h: d.getUTCHours(), min: d.getUTCMinutes() };
   }
 
@@ -126,15 +132,110 @@
     return null;
   }
 
+  // ---- weather (Open-Meteo, no key): WMO code -> kind and Vietnamese words
+  function kindOf(code, day) {
+    if (code === 0 || code === 1) return day ? 'sun' : 'moon';
+    if (code === 2) return day ? 'partly' : 'partlyNight';
+    if (code === 3) return 'cloud';
+    if (code === 45 || code === 48) return 'fog';
+    if (code >= 51 && code <= 67) return 'rain';
+    if (code >= 71 && code <= 77) return 'snow';
+    if (code >= 80 && code <= 82) return 'rain';
+    if (code === 85 || code === 86) return 'snow';
+    if (code >= 95) return 'storm';
+    return 'cloud';
+  }
+  function wordsOf(code) {
+    if (code === 0) return 'Tr\u1eddi quang';
+    if (code === 1) return 'G\u1ea7n nh\u01b0 quang';
+    if (code === 2) return '\u00cdt m\u00e2y';
+    if (code === 3) return 'Nhi\u1ec1u m\u00e2y';
+    if (code === 45 || code === 48) return 'S\u01b0\u01a1ng m\u00f9';
+    if (code >= 51 && code <= 57) return 'M\u01b0a ph\u00f9n';
+    if (code >= 61 && code <= 67) return 'M\u01b0a';
+    if (code >= 71 && code <= 77) return 'Tuy\u1ebft';
+    if (code >= 80 && code <= 82) return 'M\u01b0a r\u00e0o';
+    if (code === 85 || code === 86) return 'Tuy\u1ebft r\u01a1i';
+    if (code >= 95) return 'D\u00f4ng';
+    return '';
+  }
+  var DOW_SHORT = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'];
+
+  // Weather icons drawn with plain views (no image files).
+  function dot(x, y, d, color, key) {
+    return ce(View, { key: key, style: { position: 'absolute', left: x, top: y, width: d, height: d, borderRadius: d / 2, backgroundColor: color } });
+  }
+  function bar(x, y, w, h, color, key) {
+    return ce(View, { key: key, style: { position: 'absolute', left: x, top: y, width: w, height: h, borderRadius: h / 2, backgroundColor: color } });
+  }
+  function cloudParts(s, ox, oy, color, k) {
+    return [dot(ox + s * 0.10, oy + s * 0.36, s * 0.34, color, k + 'a'), dot(ox + s * 0.30, oy + s * 0.20, s * 0.46, color, k + 'b'),
+            dot(ox + s * 0.56, oy + s * 0.34, s * 0.34, color, k + 'c'), bar(ox + s * 0.14, oy + s * 0.48, s * 0.72, s * 0.22, color, k + 'd')];
+  }
+  function WeatherIcon(p) {
+    var s = p.size, k = p.kind, parts = [];
+    var SUN = '#FFC940', MOON = '#E9E4CF', CLOUD = '#E4EAF4', DARK = '#9AA7BA', RAIN = '#5AB4FF';
+    if (k === 'sun') parts.push(dot(s * 0.2, s * 0.2, s * 0.6, SUN, 's'));
+    else if (k === 'moon') parts.push(dot(s * 0.22, s * 0.22, s * 0.56, MOON, 'm'));
+    else if (k === 'partly' || k === 'partlyNight') { parts.push(dot(s * 0.08, s * 0.06, s * 0.46, k === 'partly' ? SUN : MOON, 's')); parts = parts.concat(cloudParts(s, 0, s * 0.12, CLOUD, 'c')); }
+    else if (k === 'fog') { parts.push(bar(s * 0.12, s * 0.30, s * 0.76, s * 0.10, CLOUD, 'f1')); parts.push(bar(s * 0.06, s * 0.48, s * 0.76, s * 0.10, CLOUD, 'f2')); parts.push(bar(s * 0.18, s * 0.66, s * 0.70, s * 0.10, CLOUD, 'f3')); }
+    else {
+      parts = parts.concat(cloudParts(s, 0, -s * 0.06, k === 'storm' ? DARK : CLOUD, 'c'));
+      if (k === 'rain') [0.24, 0.46, 0.68].forEach(function (x, i) { parts.push(bar(s * x, s * 0.72, s * 0.07, s * 0.20, RAIN, 'r' + i)); });
+      if (k === 'snow') [0.24, 0.46, 0.68].forEach(function (x, i) { parts.push(dot(s * x, s * 0.74, s * 0.12, '#FFFFFF', 'n' + i)); });
+      if (k === 'storm') { parts.push(bar(s * 0.44, s * 0.66, s * 0.10, s * 0.30, SUN, 'l1')); }
+    }
+    return ce(View, { style: { width: s, height: s, marginRight: p.gap || 0 } }, parts);
+  }
+
+  // fetch with our own timeout (a host that does not answer only fails after 60 s).
+  function getJson(url, ms) {
+    return new Promise(function (resolve) {
+      var done = false;
+      var t = setTimeout(function () { if (!done) { done = true; resolve(null); } }, ms);
+      fetch(url, { headers: { Accept: 'application/json' } }).then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (j) { if (!done) { done = true; clearTimeout(t); resolve(j); } })
+        .catch(function () { if (!done) { done = true; clearTimeout(t); resolve(null); } });
+    });
+  }
+
   function J13Lunar(props) {
-    var settings = props.settings || {};
+    var settings = props.settings || {}, cfg = props.config || {};
+    var place = cfg.place || null;                                 // {name, lat, lon, unit: 'F'|'C'}
+    var hubVisible = props.hubVisible !== false;
     var s = React.useState(Date.now()), tick = s[0], setTick = s[1];
+    var sw = React.useState(null), wx = sw[0], setWx = sw[1];
     React.useEffect(function () {
       var id = setInterval(function () { setTick(Date.now()); }, 20000);
       return function () { clearInterval(id); };
     }, []);
+    // Last weather kept per user, so the tile is full at once after a sign-in.
+    React.useEffect(function () {
+      if (props.storage) props.storage.get('wx', null).then(function (v) { if (v && !wx) setWx(v); });
+    }, []);
+    React.useEffect(function () {
+      if (!place || !hubVisible) return;
+      var live = true;
+      function load() {
+        var url = 'https://api.open-meteo.com/v1/forecast?latitude=' + place.lat + '&longitude=' + place.lon +
+          '&current=temperature_2m,weather_code,is_day,apparent_temperature' +
+          '&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=5&timezone=auto' +
+          (place.unit === 'C' ? '' : '&temperature_unit=fahrenheit');
+        getJson(url, 8000).then(function (j) {
+          if (!live || !j || !j.current) return;
+          var w = { at: Date.now(), offset: j.utc_offset_seconds, cur: j.current, daily: j.daily };
+          setWx(w);
+          if (props.storage) props.storage.set('wx', w);
+        });
+      }
+      load();
+      var id = setInterval(load, 15 * 60000);
+      return function () { live = false; clearInterval(id); };
+    }, [hubVisible, place && place.lat, place && place.lon]);
+
+    var offset = wx && typeof wx.offset === 'number' ? wx.offset : settings.zone === 'vn' ? TZ * 3600 : null;
+    var t = nowIn(offset);
     var cache = React.useRef({ key: '', ev: null, lunar: null });
-    var t = vnNow();
     var key = t.y + '-' + t.m + '-' + t.d;
     if (cache.current.key !== key) cache.current = { key: key, lunar: solarToLunar(t.d, t.m, t.y), ev: nextEvent(t) };
     var l = cache.current.lunar, ev = cache.current.ev;
@@ -148,16 +249,56 @@
     var lunarText = say(W.lunar + ' ' + l[0] + ' ' + W.month + ' ' + l[1] + (l[3] ? ' ' + W.leap : '') + ', ' + W.year + ' ' + canChi);
     var evText = ev ? say(ev.days === 0 ? ev.name + ' ' + W.today + '!' : ev.name + ': ' + W.left + ' ' + ev.days + ' ' + W.days) : '';
 
-    var cfg = props.config || {};
-    var big = (props.height || 152) >= 300;
-    return ce(View, { style: { width: props.width || 504, height: props.height || 152, padding: 16 } },
-      ce(View, { style: { flexDirection: 'row', alignItems: 'center' } },
-        ce(wh.Text, { style: { fontSize: big ? F.Size3XLarge : F.SizeXLarge, marginRight: 16 } }, time),
-        ce(View, { style: { flex: 1 } },
-          ce(Label, { style: { fontSize: F.Size3XSmall }, numberOfLines: 1 }, solar),
-          ce(Label, { style: { fontSize: F.Size3XSmall, opacity: 0.7 }, numberOfLines: big ? 2 : 1 }, lunarText))),
-      ev ? ce(Label, { style: { fontSize: F.Size3XSmall, marginTop: big ? 24 : 8, opacity: ev.days === 0 ? 1 : 0.8 }, numberOfLines: 1 }, evText) : null,
-      null);
+    var height = props.height || 152, big = height >= 300, full = height >= 480;
+    var deg = String.fromCharCode(176);
+    var cur = wx && wx.cur, daily = wx && wx.daily;
+    var unit = place && place.unit === 'C' ? 'C' : 'F';
+
+    var clockRow = ce(View, { style: { flexDirection: 'row', alignItems: 'center' } },
+      ce(wh.Text, { style: { fontSize: big ? F.Size3XLarge : F.SizeXLarge, marginRight: 16 } }, time),
+      ce(View, { style: { flex: 1 } },
+        ce(Label, { style: { fontSize: F.Size3XSmall }, numberOfLines: 1 }, solar),
+        ce(Label, { style: { fontSize: F.Size3XSmall, opacity: 0.7 }, numberOfLines: big ? 2 : 1 }, lunarText)));
+
+    var weatherRow = null, forecast = null;
+    if (!place) weatherRow = big ? ce(Label, { style: { fontSize: F.Size4XSmall, opacity: 0.6, marginTop: 14 }, numberOfLines: 2 }, say('Th\u1eddi ti\u1ebft: ch\u01b0a ch\u1ecdn n\u01a1i (J13PS > Settings).')) : null;
+    else if (!cur) weatherRow = ce(Label, { style: { fontSize: F.Size4XSmall, opacity: 0.6, marginTop: big ? 14 : 6 } }, say('\u0110ang t\u1ea3i th\u1eddi ti\u1ebft ' + place.name + '...'));
+    else {
+      var hi = daily ? Math.round(daily.temperature_2m_max[0]) : null, lo = daily ? Math.round(daily.temperature_2m_min[0]) : null;
+      if (!big) {
+        weatherRow = ce(View, { style: { flexDirection: 'row', alignItems: 'center', marginTop: 6 } },
+          ce(WeatherIcon, { size: 30, kind: kindOf(cur.weather_code, cur.is_day), gap: 8 }),
+          ce(Label, { style: { fontSize: F.Size3XSmall }, numberOfLines: 1 },
+            Math.round(cur.temperature_2m) + deg + unit + '  ' + say(wordsOf(cur.weather_code)) + (hi !== null ? '   ' + hi + deg + ' / ' + lo + deg : '')));
+      } else {
+        weatherRow = ce(View, { style: { flexDirection: 'row', alignItems: 'center', marginTop: full ? 24 : 14 } },
+          ce(WeatherIcon, { size: full ? 84 : 64, kind: kindOf(cur.weather_code, cur.is_day), gap: 14 }),
+          ce(wh.Text, { style: { fontSize: full ? F.Size3XLarge : F.Size2XLarge, marginRight: 14 } }, Math.round(cur.temperature_2m) + deg),
+          ce(View, { style: { flex: 1 } },
+            ce(Label, { style: { fontSize: F.Size2XSmall }, numberOfLines: 1 }, say(wordsOf(cur.weather_code))),
+            ce(Label, { style: { fontSize: F.Size4XSmall, opacity: 0.7 }, numberOfLines: 1 },
+              say('Cao ') + hi + deg + say('  Th\u1ea5p ') + lo + deg + say('  C\u1ea3m gi\u00e1c ') + Math.round(cur.apparent_temperature) + deg),
+            ce(Label, { style: { fontSize: F.Size4XSmall, opacity: 0.5 }, numberOfLines: 1 }, place.name)));
+        if (daily && daily.time) {
+          var days = [];
+          for (var i = 1; i < daily.time.length && days.length < 4; i++) {
+            var parts = String(daily.time[i]).split('-');
+            var dow = new Date(Date.UTC(+parts[0], +parts[1] - 1, +parts[2])).getUTCDay();
+            days.push({ label: DOW_SHORT[dow], code: daily.weather_code[i], hi: Math.round(daily.temperature_2m_max[i]), lo: Math.round(daily.temperature_2m_min[i]) });
+          }
+          forecast = ce(View, { style: { flexDirection: 'row', marginTop: full ? 24 : 12 } }, days.map(function (d, j) {
+            return ce(View, { key: 'd' + j, style: { width: 118, alignItems: 'center' } },
+              ce(Label, { style: { fontSize: F.Size4XSmall, opacity: 0.7 } }, d.label),
+              ce(WeatherIcon, { size: full ? 44 : 32, kind: kindOf(d.code, 1) }),
+              ce(Label, { style: { fontSize: F.Size4XSmall } }, d.hi + deg + ' / ' + d.lo + deg));
+          }));
+        }
+      }
+    }
+
+    return ce(View, { style: { width: props.width || 504, height: height, padding: 16 } },
+      clockRow, weatherRow, forecast,
+      ev && (big || !cur) ? ce(Label, { style: { fontSize: F.Size3XSmall, marginTop: full ? 24 : big ? 10 : 6, opacity: ev.days === 0 ? 1 : 0.8 }, numberOfLines: 1 }, evText) : null);
   }
 
   // Exposed for tests run outside the console.

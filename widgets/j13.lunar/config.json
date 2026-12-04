@@ -1,12 +1,47 @@
 {
   "id": "j13.lunar",
-  "title": "J13 Lich Viet",
-  "description": "Time, Vietnamese lunar date, the year's can chi, and the next holiday (Tet, Trung Thu...).",
+  "title": "J13 Lich Viet & Thoi tiet",
+  "description": "Clock, Vietnamese lunar date, weather and a 4-day forecast for your place (Open-Meteo), and the next holiday.",
   "iconId": "date_time",
-  "size": 1,
+  "size": 2,
   "settings": [
-    { "id": "accents", "title": "Vietnamese accents", "type": "toggle", "default": true },
-    { "id": "clock", "title": "Clock", "type": "choice",
-      "options": [ { "value": "24", "label": "24 h" }, { "value": "12", "label": "12 h" } ], "default": "24" }
+    {
+      "id": "accents",
+      "title": "Vietnamese accents",
+      "type": "toggle",
+      "default": true
+    },
+    {
+      "id": "clock",
+      "title": "Clock",
+      "type": "choice",
+      "options": [
+        {
+          "value": "24",
+          "label": "24 h"
+        },
+        {
+          "value": "12",
+          "label": "12 h"
+        }
+      ],
+      "default": "24"
+    },
+    {
+      "id": "zone",
+      "title": "Clock without a weather place",
+      "type": "choice",
+      "options": [
+        {
+          "value": "console",
+          "label": "Console clock"
+        },
+        {
+          "value": "vn",
+          "label": "Vietnam (UTC+7)"
+        }
+      ],
+      "default": "console"
+    }
   ]
 }
