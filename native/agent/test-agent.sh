@@ -280,6 +280,7 @@ contains "pldmgr: status" "$(curl -s $L/api/safe-boot)" '"agentInFolder":true,"l
 quit_agent
 : > /tmp/loaded.bin; boot_agent
 check "pldmgr: boot loads the rest of the list" "$(tr -d '\177' < /tmp/loaded.bin)" 'ELFa|ELFb|'
+check "pldmgr: j13-boot is never applied as the whole autoload.txt" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$L/api/apply?profile=j13-boot")" 409
 contains "pldmgr: safe boot off" "$(curl -s -X DELETE $L/api/safe-boot)" '"ok":true'
 check "pldmgr: autoload.txt is the owner's list again" "$(cat $P/autoload.txt)" "$(printf '%s' "$ORIG")"
 check "pldmgr: owner's list backed up" "$(cat $P/autoload.txt.j13bak)" "$(printf '%s' "$ORIG")"

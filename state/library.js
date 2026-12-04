@@ -220,6 +220,7 @@ export function createLibrary({FileSystem, payloadDir, log = () => {}, now = () 
 
   /** The profile becomes the boot set (autoload.txt; the previous one is kept as autoload.txt.bak). */
   function applyProfile(id) {
+    if (id === 'j13-boot') throw new Error('j13-boot is J13 boot\'s own list; turn J13 boot off in Settings instead');
     const text = readText(`${PROFILES_DIR}/${id}.txt`, null);
     if (text === null) throw new Error('No such profile');
     const previous = readText(autoloadPath(), null);

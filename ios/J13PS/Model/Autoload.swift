@@ -28,7 +28,7 @@ struct AutoloadFile: Equatable, Sendable {
     /// (with Payload Manager they are ordinary lines of autoload.txt).
     static func essential(_ name: String) -> Bool {
         let lower = name.lowercased()
-        return lower.contains("elfldr") || lower.contains("j13ps-agent")
+        return lower.contains("elfldr") || lower.contains("kstuff") || lower.contains("j13ps-agent")
     }
 
     /// The boot chain: never deleted from the phone.

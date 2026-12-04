@@ -25,7 +25,7 @@ import {fwNumber} from './state/feeds.js';
 import {KIND_INFO, formatBytes, ago} from './state/assets.js';
 import {Button, PrimaryButton, Badge, Progress, Icon, Section, jobLine, plainText, hint, small, body} from './ui.jsx';
 
-const VERSION = '0.5.1';
+const VERSION = '0.5.2';
 const BACKUP_DIR = '/data/j13ps-hb/backups';
 const PAYLOAD_DIRS = [DEFAULT_PAYLOAD_DIR, '/data/payloads', '/mnt/usb0/ps5_autoloader'];
 const ACTIVE = ['queued', 'downloading', 'extracting', 'installing', 'moving'];
@@ -219,7 +219,7 @@ function DetailPage({store, id, onClose, onMessage}) {
 // ---------------------------------------------------------------- Payloads
 // The ELF loader and the agent: never unloaded, loaded again or deleted from here
 // (with Payload Manager they are ordinary autoload lines).
-const essential = name => /elfldr|j13ps-agent/i.test(name);
+const essential = name => /elfldr|kstuff|j13ps-agent/i.test(name);
 const undeletable = name => /elfldr|kstuff|j13ps-agent/i.test(name);
 
 function PayloadRow({item, total, onLoad, onToggle, onMove, onDelete, onPin, onWatch, onRollback}) {
@@ -274,7 +274,8 @@ function ProfilesBar({library, agent, onMessage, onChange}) {
       </View>
       {profiles.length ? (
         <View className="flex-row gap-3 flex-wrap">
-          {profiles.map(profile => (
+          {/* j13-boot is J13 boot's own list (the part after elfldr): never the whole autoload.txt. */}
+          {profiles.filter(profile => profile.id !== 'j13-boot').map(profile => (
             <Button key={profile.id} label={`Boot with ${profile.name}`}
               onPress={() => act(() => library.applyProfile(profile.id), `${profile.name} is now the autoload list (the old one is in autoload.txt.bak)`)} />
           ))}
@@ -455,6 +456,8 @@ function BackupSection({agent, onMessage}) {
 function SettingsPage({store, log, agent, onMessage}) {
   const settings = store.settings();
   const [agentInfo, setAgentInfo] = useState(agent.lastInfo());
+  // Ask the agent when the page opens (J13 boot may have started it before the app).
+  useEffect(() => { agent.info().then(setAgentInfo); }, []);
   const feeds = store.feedStatus();
   const run = fn => { try { onMessage(fn()); } catch (err) { onMessage(err.message); } };
   return (

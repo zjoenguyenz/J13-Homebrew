@@ -52,7 +52,7 @@
 #ifndef LOADER_PORT
 #define LOADER_PORT 9021
 #endif
-#define AGENT_VERSION "0.5.1"
+#define AGENT_VERSION "0.5.2"
 #define DEFAULT_PORT 8891
 #define HB_DIR AGENT_ROOT "/j13ps-hb"
 #define DEFAULT_PAYLOAD_DIR AGENT_ROOT "/ps5_autoloader"
@@ -1658,6 +1658,8 @@ static void handle(int fd, int local) {
   if (!strcmp(rq.path, "/api/apply") && !strcmp(rq.method, "POST")) {
     char id[40], src[512], dst[512], bak[520];
     if (!query_param(rq.query, "profile", id, sizeof id) || !valid_profile_id(id) || !strcmp(id, "autoload")) { reply_error(fd, 400, "missing or invalid ?profile="); return; }
+    // j13-boot is only the part of the boot list after elfldr: as the whole autoload.txt the console would not boot it.
+    if (!strcmp(id, "j13-boot")) { reply_error(fd, 409, "j13-boot is J13 boot's own list; turn J13 boot off instead"); return; }
     snprintf(src, sizeof src, "%s/%s.txt", PROFILES_DIR, id);
     size_t len = 0;
     char *text = read_file(src, 64 * 1024, &len);

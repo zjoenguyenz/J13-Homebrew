@@ -72,7 +72,9 @@ struct PayloadsView: View {
                             .buttonStyle(.borderedProminent)
                             .disabled(model.busy.contains("profile:" + profile.id))
                         Menu {
-                            Button("Boot with this set") { Task { await model.applyProfile(profile) } }
+                            if profile.id != "j13-boot" {   // J13 boot's own list: never the whole autoload.txt
+                                Button("Boot with this set") { Task { await model.applyProfile(profile) } }
+                            }
                             Button("Delete", role: .destructive) { Task { await model.deleteProfile(profile) } }
                         } label: { Image(systemName: "ellipsis.circle") }
                     }
