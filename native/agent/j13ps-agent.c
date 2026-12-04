@@ -53,7 +53,7 @@
 #ifndef LOADER_PORT
 #define LOADER_PORT 9021
 #endif
-#define AGENT_VERSION "0.6.1"
+#define AGENT_VERSION "0.6.2"
 #define DEFAULT_PORT 8891
 #define HB_DIR AGENT_ROOT "/j13ps-hb"
 #define DEFAULT_PAYLOAD_DIR AGENT_ROOT "/ps5_autoloader"
@@ -1327,6 +1327,48 @@ static void game_art(int fd, const char *title) {
   reply_json(fd, 200, body);
 }
 
+// Installed titles (game metadata in /user/appmeta), newest first: for the Hub widgets.
+static void list_games(int fd, int limit) {
+  typedef struct { char id[10]; char name[120]; time_t at; } game_t;
+  static game_t games[400];
+  int n = 0;
+  DIR *d = opendir(APPMETA_ROOT);
+  if (d) {
+    struct dirent *e;
+    while ((e = readdir(d)) && n < 400) {
+      if (!valid_title(e->d_name) || !strncmp(e->d_name, "NPXS", 4)) continue;
+      char p[300]; struct stat st;
+      snprintf(p, sizeof p, "%s/%s/icon0.png", APPMETA_ROOT, e->d_name);
+      if (stat(p, &st)) continue;                      // only titles with a cover
+      snprintf(games[n].id, sizeof games[n].id, "%.9s", e->d_name);
+      games[n].at = st.st_mtime; games[n].name[0] = 0;
+      snprintf(p, sizeof p, "%s/%s/param.json", APPMETA_ROOT, e->d_name);
+      char *param = read_file(p, 256 * 1024, 0);
+      if (param) { json_string_after(param, "titleName", games[n].name, sizeof games[n].name); free(param); }
+      n++;
+    }
+    closedir(d);
+  }
+  for (int i = 1; i < n; i++) {                         // newest install first
+    game_t g = games[i]; int j = i - 1;
+    while (j >= 0 && games[j].at < g.at) { games[j + 1] = games[j]; j--; }
+    games[j + 1] = g;
+  }
+  if (limit <= 0 || limit > n) limit = n;
+  size_t cap = 64 * 1024, o = 0;
+  char *out = malloc(cap);
+  if (!out) { reply_error(fd, 500, "out of memory"); return; }
+  o += (size_t)snprintf(out + o, cap - o, "{\"items\":[");
+  for (int i = 0; i < limit && o + 400 < cap; i++) {
+    char en[260]; json_escape(en, sizeof en, games[i].name);
+    o += (size_t)snprintf(out + o, cap - o, "%s{\"titleId\":\"%s\",\"name\":\"%s\",\"at\":%lld}", i ? "," : "",
+                          games[i].id, en, (long long)games[i].at * 1000LL);
+  }
+  snprintf(out + o, cap - o, "]}");
+  reply_json(fd, 200, out);
+  free(out);
+}
+
 // ---------------------------------------------------------------- Welcome Hub
 // The Welcome Hub (NPXS40063) shows when its row in every tbl_iconinfo_<user>
 // table of the shell's app.db has visible = 1 (what WelcomeHubActivator sets).
@@ -1819,6 +1861,13 @@ static void handle(int fd, int local) {
     return;
   }
   if (!strcmp(rq.path, "/api/restore") && !strcmp(rq.method, "POST")) { handle_restore(fd, &rq); return; }
+
+  if (!strcmp(rq.path, "/api/games") && !strcmp(rq.method, "GET")) {
+    char lim[8] = "";
+    query_param(rq.query, "limit", lim, sizeof lim);
+    list_games(fd, atoi(lim));
+    return;
+  }
 
   if (!strcmp(rq.path, "/api/art") && !strcmp(rq.method, "GET")) {
     char title[16] = "";

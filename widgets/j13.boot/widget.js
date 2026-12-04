@@ -38,6 +38,7 @@
     var s2 = React.useState(''), status = s2[0], setStatus = s2[1];
     var s3 = React.useState(false), busy = s3[0], setBusy = s3[1];
     var s4 = React.useState(null), summary = s4[0], setSummary = s4[1];
+    var s5 = React.useState([]), runningNames = s5[0], setRunningNames = s5[1];
     var mounted = React.useRef(true);
 
     function refresh() {
@@ -51,6 +52,9 @@
         if (boot && boot.safeMode) line = 'SAFE MODE - ' + line;
         else if (boot && boot.enabled) line = 'J13 boot ' + boot.phase + ' - ' + line;
         setSummary(line);
+        // "repo/ftpsrv-drakmor@d84ef751" -> "ftpsrv-drakmor"
+        setRunningNames(r[0].map(function (p) { return String(p.file || p.name).replace(/^(local|repo)\//, '').replace(/@.*$/, '').replace(/\.(elf|bin)$/i, ''); })
+          .filter(function (n, i, a) { return a.indexOf(n) === i; }).sort());
       });
     }
 
@@ -100,7 +104,13 @@
     return ce(View, { style: { width: props.width || 504, height: props.height || 152, padding: 16 } },
       ce(wh.Title, { iconId: cfg.iconId, badge: busy ? 'Loading...' : (props.active ? 'X: start' : null), style: { marginBottom: 4 } }, cfg.title || 'J13 Quick Start'),
       body,
-      line ? ce(Label, { style: [styles.small, status ? null : styles.dim, { marginTop: 4 }], numberOfLines: 1 }, line) : null);
+      line ? ce(Label, { style: [styles.small, status ? null : styles.dim, { marginTop: 4 }], numberOfLines: 1 }, line) : null,
+      tall && runningNames.length ? ce(View, { style: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 10 } },
+        runningNames.slice(0, (props.height || 152) >= 480 ? 16 : 8).map(function (n) {
+          return ce(View, { key: n, style: { width: 232, flexDirection: 'row', alignItems: 'center', marginBottom: 8 } },
+            ce(View, { style: { width: 10, height: 10, borderRadius: 5, backgroundColor: '#4ADE80', marginRight: 10 } }),
+            ce(Label, { style: { fontSize: F.Size3XSmall }, numberOfLines: 1 }, n));
+        })) : null);
   }
 
   wh.register(J13Boot);

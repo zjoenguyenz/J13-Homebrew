@@ -328,6 +328,13 @@ printf 'AGENT1\n8891\n' | "$AGENT" > /dev/null 2>&1 & sleep 0.5
 contains "art: a game's icon" "$(curl -s "$L/api/art?title=PPSA28997")" '"name":"God of War Sons of Sparta","url":"http://127.0.0.1:8098/j13.nowplaying/art-PPSA28997.png"'
 check "art: copied for the bridge" "$(cat /tmp/agentroot/wh-widgets/j13.nowplaying/art-PPSA28997.png | tail -c 4)" 'game'
 contains "art: a homebrew app's icon" "$(curl -s "$L/api/art?title=PPSA99421")" 'art-PPSA99421.png'
+mkdir -p /tmp/agentroot/appmeta/PPSA01650 /tmp/agentroot/appmeta/NPXS40063; printf 'x' > /tmp/agentroot/appmeta/PPSA01650/icon0.png; printf 'x' > /tmp/agentroot/appmeta/NPXS40063/icon0.png
+touch -d '2026-01-01' /tmp/agentroot/appmeta/PPSA01650/icon0.png
+GAMES=$(curl -s "$L/api/games")
+contains "games: installed titles, newest first, with names" "$GAMES" '{"items":[{"titleId":"PPSA28997","name":"God of War Sons of Sparta"'
+contains "games: older one listed after" "$GAMES" '{"titleId":"PPSA01650","name":""'
+case "$GAMES" in *NPXS*) echo "FAIL system apps listed"; fail=1;; *) echo "ok   games: system apps (NPXS) left out";; esac
+check "games: limit" "$(curl -s "$L/api/games?limit=1" | grep -o titleId | wc -l | tr -d ' ')" 1
 check "art: unknown title" "$(curl -s -o /dev/null -w '%{http_code}' "$L/api/art?title=PPSA00000")" 404
 check "art: bad title" "$(curl -s -o /dev/null -w '%{http_code}' "$L/api/art?title=../../x")" 400
 quit_agent
