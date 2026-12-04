@@ -1327,8 +1327,27 @@ static void game_art(int fd, const char *title) {
   reply_json(fd, 200, body);
 }
 
+// A number field ("key": 123) of a JSON text, or -1.
+static long json_number_after(const char *text, const char *key) {
+  char pat[64]; snprintf(pat, sizeof pat, "\"%s\"", key);
+  const char *k = strstr(text, pat);
+  if (!k) return -1;
+  k += strlen(pat);
+  while (*k == ' ' || *k == ':' || *k == '\t') k++;
+  return (*k >= '0' && *k <= '9') ? atol(k) : -1;
+}
+
+// A real game: category 0 (apps such as YouTube are 65536 and up) built with Sony's SDK
+// (homebrew packages carry sdkVersion 0x0000000000000000).
+static int is_game(const char *param) {
+  char sdk[32] = "";
+  json_string_after(param, "sdkVersion", sdk, sizeof sdk);
+  return json_number_after(param, "applicationCategoryType") == 0 && sdk[0] && strspn(sdk + 2, "0") != strlen(sdk + 2);
+}
+
 // Installed titles (game metadata in /user/appmeta), newest first: for the Hub widgets.
-static void list_games(int fd, int limit) {
+// all=0: games only (no apps, no homebrew).
+static void list_games(int fd, int limit, int all) {
   typedef struct { char id[10]; char name[120]; time_t at; } game_t;
   static game_t games[400];
   int n = 0;
@@ -1344,8 +1363,9 @@ static void list_games(int fd, int limit) {
       games[n].at = st.st_mtime; games[n].name[0] = 0;
       snprintf(p, sizeof p, "%s/%s/param.json", APPMETA_ROOT, e->d_name);
       char *param = read_file(p, 256 * 1024, 0);
+      int keep = all || (param && is_game(param));
       if (param) { json_string_after(param, "titleName", games[n].name, sizeof games[n].name); free(param); }
-      n++;
+      if (keep) n++;
     }
     closedir(d);
   }
@@ -1863,9 +1883,10 @@ static void handle(int fd, int local) {
   if (!strcmp(rq.path, "/api/restore") && !strcmp(rq.method, "POST")) { handle_restore(fd, &rq); return; }
 
   if (!strcmp(rq.path, "/api/games") && !strcmp(rq.method, "GET")) {
-    char lim[8] = "";
+    char lim[8] = "", all[8] = "";
     query_param(rq.query, "limit", lim, sizeof lim);
-    list_games(fd, atoi(lim));
+    query_param(rq.query, "all", all, sizeof all);
+    list_games(fd, atoi(lim), all[0] == '1');
     return;
   }
 

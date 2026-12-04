@@ -328,12 +328,19 @@ printf 'AGENT1\n8891\n' | "$AGENT" > /dev/null 2>&1 & sleep 0.5
 contains "art: a game's icon" "$(curl -s "$L/api/art?title=PPSA28997")" '"name":"God of War Sons of Sparta","url":"http://127.0.0.1:8098/j13.nowplaying/art-PPSA28997.png"'
 check "art: copied for the bridge" "$(cat /tmp/agentroot/wh-widgets/j13.nowplaying/art-PPSA28997.png | tail -c 4)" 'game'
 contains "art: a homebrew app's icon" "$(curl -s "$L/api/art?title=PPSA99421")" 'art-PPSA99421.png'
-mkdir -p /tmp/agentroot/appmeta/PPSA01650 /tmp/agentroot/appmeta/NPXS40063; printf 'x' > /tmp/agentroot/appmeta/PPSA01650/icon0.png; printf 'x' > /tmp/agentroot/appmeta/NPXS40063/icon0.png
+mkdir -p /tmp/agentroot/appmeta/PPSA01650 /tmp/agentroot/appmeta/NPXS40063 /tmp/agentroot/appmeta/PPSA01651 /tmp/agentroot/appmeta/PPSA99059
+printf 'x' > /tmp/agentroot/appmeta/PPSA01650/icon0.png; printf 'x' > /tmp/agentroot/appmeta/NPXS40063/icon0.png; printf 'x' > /tmp/agentroot/appmeta/PPSA01651/icon0.png; printf 'x' > /tmp/agentroot/appmeta/PPSA99059/icon0.png
+printf '{"applicationCategoryType": 0, "sdkVersion": "0x0900000000000000", "localizedParameters":{"en-US":{"titleName":"God of War Sons of Sparta"}}}' > /tmp/agentroot/appmeta/PPSA28997/param.json
+printf '{"applicationCategoryType": 0, "sdkVersion": "0x0800000000000000"}' > /tmp/agentroot/appmeta/PPSA01650/param.json
+printf '{"applicationCategoryType": 65536, "sdkVersion": "0x0900000000000000", "titleName": "YouTube"}' > /tmp/agentroot/appmeta/PPSA01651/param.json
+printf '{"applicationCategoryType": 0, "sdkVersion": "0x0000000000000000", "titleName": "Padrino Store"}' > /tmp/agentroot/appmeta/PPSA99059/param.json
 touch -d '2026-01-01' /tmp/agentroot/appmeta/PPSA01650/icon0.png
 GAMES=$(curl -s "$L/api/games")
 contains "games: installed titles, newest first, with names" "$GAMES" '{"items":[{"titleId":"PPSA28997","name":"God of War Sons of Sparta"'
 contains "games: older one listed after" "$GAMES" '{"titleId":"PPSA01650","name":""'
 case "$GAMES" in *NPXS*) echo "FAIL system apps listed"; fail=1;; *) echo "ok   games: system apps (NPXS) left out";; esac
+case "$GAMES" in *YouTube*|*Padrino*) echo "FAIL apps or homebrew listed as games"; fail=1;; *) echo "ok   games: apps (category 65536) and homebrew (sdk 0) left out";; esac
+contains "games: all=1 lists apps too" "$(curl -s "$L/api/games?all=1")" 'YouTube'
 check "games: limit" "$(curl -s "$L/api/games?limit=1" | grep -o titleId | wc -l | tr -d ' ')" 1
 check "art: unknown title" "$(curl -s -o /dev/null -w '%{http_code}' "$L/api/art?title=PPSA00000")" 404
 check "art: bad title" "$(curl -s -o /dev/null -w '%{http_code}' "$L/api/art?title=../../x")" 400
